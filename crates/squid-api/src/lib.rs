@@ -331,6 +331,22 @@ pub fn app(state: AppState) -> Router {
             "/rest/noteTargets/groupBy",
             get(rest::group_by_note_targets),
         )
+        .route(
+            "/api/v1/audiences",
+            post(rest::create_audience).get(rest::list_audiences),
+        )
+        .route(
+            "/api/v1/audiences/{id}",
+            get(rest::get_audience)
+                .patch(rest::update_audience)
+                .delete(rest::delete_audience),
+        )
+        .route("/api/v1/audiences/{id}/members", get(rest::list_audience_members))
+        .route(
+            "/api/v1/audiences/{id}/exports",
+            post(rest::create_audience_export).get(rest::list_audience_exports),
+        )
+        .route("/api/v1/audiences/{id}/exports/{exportId}", get(rest::get_audience_export))
         .route("/files/upload/{id}", axum::routing::put(rest::upload_file))
         .route("/files/{id}", get(rest::download_file))
         .route("/rest/me", get(rest::me))

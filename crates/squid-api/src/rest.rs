@@ -484,6 +484,442 @@ fn csv_response(rows: Vec<Vec<String>>) -> AppResult<axum::response::Response> {
         .into_response())
 }
 
+// ----- audiences /api/v1 (integration surface for the Voxora ecosystem) ----
+//
+// Audiences are persisted `FilterExpr` segmentation; membership is always
+// re-materialized through the same compile path used by /rest/people, and
+// exports are versioned snapshots. This surface is intentionally separate
+// from the Twenty-style /rest/* object routes.
+
+#[derive(Debug, Deserialize)]
+pub struct CreateAudienceInput {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub filter: FilterExpr,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct UpdateAudienceInput {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub filter: Option<FilterExpr>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ListAudiencesParams {
+    #[serde(default)]
+    pub limit: Option<i64>,
+    #[serde(default)]
+    pub offset: Option<i64>,
+}
+
+const AUDIENCE_NAME_MAX: usize = 200;
+const AUDIENCE_DESCRIPTION_MAX: usize = 5_000;
+const AUDIENCE_EXPORT_MAX_PERSONS: usize = 10_000;
+
+async fn load_audience_for_workspace(
+    state: &AppState,
+    workspace_id: uuid::Uuid,
+    id: uuid::Uuid,
+) -> AppResult<squid_core::AudienceRecord> {
+    let audience = state
+        .db
+        .get_audience(workspace_id, id)
+        .await
+        .map_err(AppError::Internal)?
+        .ok_or_else(|| AppError::NotFound("audience not found".to_string()))?;
+    Ok(audience)
+}
+
+async fn materialize_audience_members(
+    state: &AppState,
+    workspace_id: uuid::Uuid,
+    audience: &squid_core::AudienceRecord,
+) -> AppResult<(Vec<squid_core::Person>, usize)> {
+    let mut members = Vec::new();
+    let mut offset = 0;
+    let page_size = 500usize;
+    while members.len() < AUDIENCE_EXPORT_MAX_PERSONS {
+        let page = state
+            .db
+            .list_persons_page(
+                workspace_id,
+                page_size as i64,
+                offset as i64,
+                None,
+                None,
+                &[],
+                Some(&audience.filter),
+            )
+            .await
+            .map_err(AppError::Internal)?;
+        offset += page.persons.len();
+        members.extend(page.persons);
+        if !page.has_next_page || offset >= AUDIENCE_EXPORT_MAX_PERSONS {
+            break;
+        }
+    }
+    if members.len() > AUDIENCE_EXPORT_MAX_PERSONS {
+        members.truncate(AUDIENCE_EXPORT_MAX_PERSONS);
+    }
+    Ok((members, offset))
+}
+
+fn validate_audience_input(name: &str, description: Option<&str>) -> AppResult<()> {
+    if name.trim().is_empty() || name.chars().count() > AUDIENCE_NAME_MAX {
+        return Err(AppError::BadRequest(format!(
+            "audience name must be 1-{AUDIENCE_NAME_MAX} non-empty characters"
+        )));
+    }
+    if description.is_some_and(|d| d.chars().count() > AUDIENCE_DESCRIPTION_MAX) {
+        return Err(AppError::BadRequest(format!(
+            "audience description must be at most {AUDIENCE_DESCRIPTION_MAX} characters"
+        )));
+    }
+    Ok(())
+}
+
+pub async fn create_audience(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<CreateAudienceInput>,
+) -> AppResult<(axum::http::StatusCode, Json<serde_json::Value>)> {
+    let auth = require_capability(&state, &headers, Capability::Update).await?;
+    validate_audience_input(&input.name, input.description.as_deref())?;
+
+    // Validate the AST through the SAME compile path records go through.
+    state
+        .db
+        .count_persons_filtered(auth.workspace_id, Some(&input.filter))
+        .await
+        .map_err(AppError::Internal)?;
+
+    let audience = state
+        .db
+        .create_audience(
+            auth.workspace_id,
+            None,
+            input.name.trim(),
+            input.description.as_deref(),
+            &input.filter,
+            auth.user_id,
+        )
+        .await;
+
+    match audience {
+        Ok(record) => {
+            let body = serde_json::to_value(record).map_err(AppError::Internal)?;
+            Ok((axum::http::StatusCode::CREATED, Json(body)))
+        }
+        Err(sqlx_err) => {
+            if is_unique_violation_anyhow(&sqlx_err) {
+                Err(AppError::Conflict(
+                    "audience with that name already exists in this workspace".to_string(),
+                ))
+            } else {
+                Err(AppError::Internal(sqlx_err))
+            }
+        }
+    }
+}
+
+fn is_unique_violation_anyhow(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<sqlx::Error>())
+        .any(|err| err.as_database_error().is_some_and(|db| db.is_unique_violation()))
+}
+
+fn is_unique_violation(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .is_some_and(|db| db.is_unique_violation())
+}
+
+pub async fn list_audiences(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(params): Query<ListAudiencesParams>,
+) -> AppResult<Json<serde_json::Value>> {
+    let auth = require_capability(&state, &headers, Capability::Read).await?;
+    let limit = params.limit.unwrap_or(50).clamp(1, state.config.max_page_size);
+    let offset = params.offset.unwrap_or(0).max(0);
+    let (audiences, total) = state
+        .db
+        .list_audiences(auth.workspace_id, limit, offset)
+        .await
+        .map_err(AppError::Internal)?;
+    let items = audiences
+        .into_iter()
+        .map(|audience| serde_json::to_value(&audience).map_err(AppError::Internal))
+        .collect::<Result<Vec<_>, AppError>>()?;
+    Ok(Json(json!({
+        "data": items,
+        "totalCount": total.max(0) as u64,
+        "limit": limit,
+        "offset": offset,
+    })))
+}
+
+pub async fn get_audience(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> AppResult<Json<serde_json::Value>> {
+    let auth = require_capability(&state, &headers, Capability::Read).await?;
+    let audience = load_audience_for_workspace(&state, auth.workspace_id, id).await?;
+    let body = serde_json::to_value(audience).map_err(AppError::Internal)?;
+    Ok(Json(body))
+}
+
+pub async fn update_audience(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(input): Json<UpdateAudienceInput>,
+) -> AppResult<Json<serde_json::Value>> {
+    let auth = require_capability(&state, &headers, Capability::Update).await?;
+    if input.name.is_none() && input.description.is_none() && input.filter.is_none() {
+        return Err(AppError::BadRequest(
+            "update audience requires name, description, or filter".to_string(),
+        ));
+    }
+    if let Some(name) = input.name.as_deref() {
+        validate_audience_input(name, None)?;
+    }
+
+    let old = load_audience_for_workspace(&state, auth.workspace_id, id).await?;
+    if let Some(filter) = input.filter.as_ref() {
+        // Filter changes must compile AND must differ from the stored AST
+        // (identical filters keep the version, so exports stay meaningful).
+        state
+            .db
+            .count_persons_filtered(auth.workspace_id, Some(filter))
+            .await
+            .map_err(AppError::Internal)?;
+        if *filter == old.filter {
+            input.filter = None;
+        }
+    }
+
+    let name = input.name.as_deref().map(str::trim);
+    let description = match input.description {
+        Some(ref d) => Some(d.as_str()),
+        None => None,
+    };
+
+    let updated = state
+        .db
+        .update_audience(auth.workspace_id, id, name, description, input.filter.as_ref())
+        .await
+        .map_err(AppError::Internal)?;
+    let updated = updated.ok_or_else(|| AppError::NotFound("audience not found".to_string()))?;
+    let body = serde_json::to_value(updated).map_err(AppError::Internal)?;
+    Ok(Json(body))
+}
+
+pub async fn delete_audience(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> AppResult<axum::http::StatusCode> {
+    let auth = require_capability(&state, &headers, Capability::SoftDelete).await?;
+    let deleted = state
+        .db
+        .delete_audience(auth.workspace_id, id)
+        .await
+        .map_err(AppError::Internal)?;
+    if deleted.is_some() {
+        Ok(axum::http::StatusCode::NO_CONTENT)
+    } else {
+        Err(AppError::NotFound("audience not found".to_string()))
+    }
+}
+
+/// Live membership preview through the audience's compiled filter (same query
+/// engine as /rest/people, so it can never disagree with it).
+pub async fn list_audience_members(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(params): Query<ListAudiencesParams>,
+) -> AppResult<Json<serde_json::Value>> {
+    let auth = require_capability(&state, &headers, Capability::Read).await?;
+    let audience = load_audience_for_workspace(&state, auth.workspace_id, id).await?;
+    let limit = params.limit.unwrap_or(20).clamp(1, state.config.max_page_size);
+    let offset = params.offset.unwrap_or(0).max(0);
+    let page = state
+        .db
+        .list_persons_page(
+            auth.workspace_id,
+            limit,
+            offset,
+            None,
+            None,
+            &[],
+            Some(&audience.filter),
+        )
+        .await
+        .map_err(AppError::Internal)?;
+    let people = serde_json::to_value(page.persons).map_err(AppError::Internal)?;
+    Ok(Json(json!({
+        "data": { "people": people },
+        "totalCount": page.total.max(0) as u64,
+        "pageInfo": {
+            "hasNextPage": page.has_next_page,
+            "hasPreviousPage": page.has_previous_page,
+        },
+        "audienceVersion": audience.version,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateAudienceExportInput {
+    pub format: String,
+}
+
+pub async fn create_audience_export(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(input): Json<CreateAudienceExportInput>,
+) -> AppResult<(axum::http::StatusCode, Json<serde_json::Value>)> {
+    let auth = require_capability(&state, &headers, Capability::Read).await?;
+    let audience = load_audience_for_workspace(&state, auth.workspace_id, id).await?;
+    let format = input.format.trim().to_lowercase();
+    if format.is_empty() {
+        return Err(AppError::BadRequest("format is required".to_string()));
+    }
+
+    let (members, _) = materialize_audience_members(&state, auth.workspace_id, &audience).await?;
+
+    let content = match format.as_str() {
+        "json" | "jsonl" => {
+            let render = match format.as_str() {
+                "jsonl" => members
+                    .iter()
+                    .map(|person| serde_json::to_string(person).map_err(AudSerde::from_serde))
+                    .collect::<Result<Vec<String>, AppError>>()?
+                    .join("\n"),
+                _ => serde_json::to_value(&members)
+                    .map_err(AppError::Internal)?
+                    .to_string(),
+            };
+            render
+        }
+        "csv" => {
+            let mut rows = vec![
+                "id,createdAt,updatedAt,firstName,lastName,primaryEmail,jobTitle"
+                    .split(',')
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>(),
+            ];
+            for person in &members {
+                rows.push(vec![
+                    person.id.to_string(),
+                    person.created_at.to_rfc3339(),
+                    person.updated_at.to_rfc3339(),
+                    person.name.first_name.clone(),
+                    person.name.last_name.clone(),
+                    person.emails.primary_email.clone(),
+                    person.job_title.clone().unwrap_or_default(),
+                ]);
+            }
+            rows.into_iter()
+                .map(|row| {
+                    row.iter().map(|v| csv_escape(v)).collect::<Vec<_>>().join(",")
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        other => {
+            return Err(AppError::BadRequest(format!(
+                "unsupported export format '{other}' (expected json, jsonl, or csv)"
+            )))
+        }
+    };
+
+    let row_count = members.len().min(i32::MAX as usize) as i32;
+    let record = state
+        .db
+        .create_audience_export(
+            auth.workspace_id,
+            id,
+            audience.version,
+            &format,
+            row_count,
+            &content,
+        )
+        .await
+        .map_err(AppError::Internal)?
+        .ok_or_else(|| AppError::NotFound("audience not found".to_string()))?;
+    let mut body = serde_json::to_value(record).map_err(AppError::Internal)?;
+    let obj = body.as_object_mut().ok_or_else(|| {
+        AppError::Internal(anyhow::anyhow!("audience export body must be an object"))
+    })?;
+    // Exports can be large; the listing returns the id and the caller fetches
+    // the snapshot explicitly. Keep the immediate POST response lean.
+    obj.remove("content");
+    Ok((axum::http::StatusCode::CREATED, Json(body)))
+}
+
+pub async fn get_audience_export(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, export_id)): Path<(Uuid, Uuid)>,
+) -> AppResult<axum::response::Response> {
+    use axum::response::IntoResponse;
+    let auth = require_capability(&state, &headers, Capability::Read).await?;
+    let record = state
+        .db
+        .get_audience_export(auth.workspace_id, id, export_id)
+        .await
+        .map_err(AppError::Internal)?
+        .ok_or_else(|| AppError::NotFound("audience export not found".to_string()))?;
+    if record.format == "csv" {
+        Ok((
+            [
+                (axum::http::header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+                (
+                    axum::http::header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"audience-export-{export_id}.csv\""),
+                ),
+            ],
+            record.content,
+        )
+            .into_response())
+    } else {
+        let body = serde_json::to_value(record).map_err(AppError::Internal)?;
+        Ok(axum::Json(body).into_response())
+    }
+}
+
+pub async fn list_audience_exports(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> AppResult<Json<serde_json::Value>> {
+    let auth = require_capability(&state, &headers, Capability::Read).await?;
+    let records = state
+        .db
+        .list_audience_exports(auth.workspace_id, id)
+        .await
+        .map_err(AppError::Internal)?;
+    let mut items = Vec::with_capacity(records.len());
+    for record in records {
+        let mut body = serde_json::to_value(record).map_err(AppError::Internal)?;
+        if let Some(obj) = body.as_object_mut() {
+            obj.remove("content");
+        }
+        items.push(body);
+    }
+    Ok(Json(json!({ "data": items })))
+}
+
 pub async fn export_people(
     State(state): State<AppState>,
     headers: HeaderMap,

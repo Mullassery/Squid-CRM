@@ -124,6 +124,37 @@ pub struct WebhookRecord {
     pub deleted_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+/// Persisted segmentation: a named `FilterExpr` plus a version counter.
+/// Members are never stored here — they are re-materialized through the same
+/// compile path used by the query REST routes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AudienceRecord {
+    pub id: Uuid,
+    pub workspace_id: Uuid,
+    pub name: String,
+    pub description: Option<String>,
+    pub filter: FilterExpr,
+    pub version: i64,
+    pub created_by: Option<Uuid>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Versioned export snapshot; `content` is the rendered JSON/CSV payload.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudienceExportRecord {
+    pub id: Uuid,
+    pub audience_id: Uuid,
+    pub audience_version: i64,
+    pub format: String,
+    pub row_count: i32,
+    pub content: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
 /// Composite `FullNameMetadata` shape used by Squid for `person.name`.
 #[derive(
     Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, async_graphql::SimpleObject,
@@ -377,7 +408,10 @@ pub struct UpdatePersonInput {
 
 /// Backend-neutral filter AST. REST/GraphQL parsers produce this; the DB layer
 /// compiles it to parameterised SQL (column names never come from input).
-#[derive(Debug, Clone, PartialEq)]
+///
+/// `Serialize`/`Deserialize` exist mainly so audiences can persist the AST
+/// verbatim (JSONB) and replay it through the *same* compile path later.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum FilterExpr {
     Id(UuidOp),
     CreatedAt(DateOp),
@@ -398,7 +432,7 @@ pub enum FilterExpr {
     Not(Box<FilterExpr>),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum UuidOp {
     Eq(Uuid),
     Neq(Uuid),
@@ -406,7 +440,7 @@ pub enum UuidOp {
     IsNull(bool),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum StringOp {
     Eq(String),
     Neq(String),
@@ -424,7 +458,7 @@ pub enum StringOp {
     IsNull(bool),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum DateOp {
     Eq(chrono::DateTime<chrono::Utc>),
     Neq(chrono::DateTime<chrono::Utc>),
@@ -495,4 +529,31 @@ pub fn error_json(status: StatusCode, message: &str) -> serde_json::Value {
         "error": status_name(status),
         "messages": [message],
     })
+}
+
+#[cfg(test)]
+mod filter_serde_tests {
+    use super::*;
+
+    #[test]
+    fn filter_expr_round_trips_through_json() {
+        let expr = FilterExpr::Or(vec![
+            FilterExpr::JobTitle(StringOp::Eq("Engineer".to_string())),
+            FilterExpr::Not(Box::new(FilterExpr::FirstName(StringOp::IsNull(false)))),
+            FilterExpr::And(vec![
+                FilterExpr::CompanyId(UuidOp::Eq(
+                    "6c774d80-730f-4e23-b707-39053977cbff".parse().unwrap(),
+                )),
+                FilterExpr::CreatedAt(DateOp::Gte(
+                    chrono::DateTime::parse_from_rfc3339("2024-01-01T00:00:00Z")
+                        .unwrap()
+                        .with_timezone(&chrono::Utc),
+                )),
+            ]),
+        ]);
+        let json = serde_json::to_value(&expr).unwrap();
+        assert!(json.get("Or").is_some());
+        let round = serde_json::from_value::<FilterExpr>(json).unwrap();
+        assert_eq!(round, expr);
+    }
 }
