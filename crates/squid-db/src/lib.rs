@@ -29,7 +29,9 @@ use squid_core::{
     ViewFilter, ViewFilterGroup, ViewFilterGroupLogicalOperator, ViewFilterOperand, ViewGroup,
     ViewKey, ViewOpenRecordIn, ViewSort, ViewSortDirection, ViewType, ViewVisibility, Workspace,
 };
-use squid_core::{RolePatch, RoleRecord, RoleWrite, WebhookRecord};
+use squid_core::{
+    AudienceExportRecord, AudienceRecord, RolePatch, RoleRecord, RoleWrite, WebhookRecord,
+};
 use uuid::Uuid;
 
 pub mod dsr;
@@ -101,6 +103,7 @@ const CORE_WEBHOOK_DELIVERIES_SQL: &str =
 const CORE_WEBHOOK_DELIVERY_REPLAY_SQL: &str =
     include_str!("../migrations/core/0013_webhook_delivery_replay.sql");
 const CORE_JOBS_SQL: &str = include_str!("../migrations/core/0014_jobs.sql");
+const CORE_AUDIENCES_SQL: &str = include_str!("../migrations/core/0015_audiences.sql");
 const CORE_DSR_SQL: &str = include_str!("../migrations/core/0016_dsr.sql");
 
 #[derive(Debug, Clone)]
@@ -508,6 +511,7 @@ impl Db {
             CORE_WEBHOOK_DELIVERIES_SQL,
             CORE_WEBHOOK_DELIVERY_REPLAY_SQL,
             CORE_JOBS_SQL,
+            CORE_AUDIENCES_SQL,
             CORE_DSR_SQL,
         ] {
             result = sqlx::raw_sql(ddl).execute(&mut *conn).await.map(|_| ());
@@ -2218,6 +2222,217 @@ impl Db {
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.as_ref().map(row_to_webhook))
+    }
+
+    // ----- audiences ------------------------------------------------------
+
+    /// Persist a named filter (audience). The AST is stored verbatim; membership
+    /// is always re-materialized through `compile_filter` (never snapshotted).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_audience(
+        &self,
+        workspace_id: Uuid,
+        id: Option<Uuid>,
+        name: &str,
+        description: Option<&str>,
+        filter: &squid_core::FilterExpr,
+        created_by: Option<Uuid>,
+    ) -> anyhow::Result<AudienceRecord> {
+        let filter_json = serde_json::to_string(filter)?;
+        let row = sqlx::query(
+            "INSERT INTO core.audiences
+                (id, workspace_id, name, description, filter_expr, version, created_by)
+             VALUES (COALESCE($1, gen_random_uuid()), $2, $3, $4, $5::jsonb, 1, $6)
+             RETURNING id, workspace_id, name, description, filter_expr::text AS filter_expr,
+                       version, created_by, created_at, updated_at, deleted_at",
+        )
+        .bind(id)
+        .bind(workspace_id)
+        .bind(name)
+        .bind(description)
+        .bind(filter_json)
+        .bind(created_by)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row_to_audience(&row))
+    }
+
+    pub async fn get_audience(
+        &self,
+        workspace_id: Uuid,
+        id: Uuid,
+    ) -> anyhow::Result<Option<AudienceRecord>> {
+        let row = sqlx::query(
+            "SELECT id, workspace_id, name, description, filter_expr::text AS filter_expr,
+                    version, created_by, created_at, updated_at, deleted_at
+             FROM core.audiences
+             WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL",
+        )
+        .bind(workspace_id)
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.as_ref().map(row_to_audience))
+    }
+
+    /// One page of audiences plus the total (offset paging; the management
+    /// surface is small, cursor paging stays on the record routes).
+    pub async fn list_audiences(
+        &self,
+        workspace_id: Uuid,
+        limit: i64,
+        offset: i64,
+    ) -> anyhow::Result<(Vec<AudienceRecord>, i64)> {
+        let rows = sqlx::query(
+            "SELECT id, workspace_id, name, description, filter_expr::text AS filter_expr,
+                    version, created_by, created_at, updated_at, deleted_at
+             FROM core.audiences
+             WHERE workspace_id = $1 AND deleted_at IS NULL
+             ORDER BY created_at DESC, id DESC
+             LIMIT $2 OFFSET $3",
+        )
+        .bind(workspace_id)
+        .bind(limit.clamp(1, 1000))
+        .bind(offset.max(0))
+        .fetch_all(&self.pool)
+        .await?;
+        let total: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM core.audiences
+             WHERE workspace_id = $1 AND deleted_at IS NULL",
+        )
+        .bind(workspace_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok((rows.iter().map(row_to_audience).collect(), total))
+    }
+
+    /// Update the definition. `version` bumps ONLY when the filter AST changes,
+    /// so human-only description edits stay version-neutral.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_audience(
+        &self,
+        workspace_id: Uuid,
+        id: Uuid,
+        name: Option<&str>,
+        description: Option<&str>,
+        filter: Option<&squid_core::FilterExpr>,
+    ) -> anyhow::Result<Option<AudienceRecord>> {
+        let filter_json = match filter {
+            Some(expr) => Some(serde_json::to_string(expr)?),
+            None => None,
+        };
+        let row = sqlx::query(
+            "UPDATE core.audiences SET
+                name = COALESCE($3, name),
+                description = COALESCE($4, description),
+                filter_expr = COALESCE($5::text::jsonb, filter_expr),
+                version = CASE WHEN $5::text IS NOT NULL THEN version + 1 ELSE version END,
+                updated_at = now()
+             WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
+             RETURNING id, workspace_id, name, description, filter_expr::text AS filter_expr,
+                       version, created_by, created_at, updated_at, deleted_at",
+        )
+        .bind(workspace_id)
+        .bind(id)
+        .bind(name)
+        .bind(description)
+        .bind(filter_json)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.as_ref().map(row_to_audience))
+    }
+
+    pub async fn delete_audience(
+        &self,
+        workspace_id: Uuid,
+        id: Uuid,
+    ) -> anyhow::Result<Option<AudienceRecord>> {
+        let row = sqlx::query(
+            "UPDATE core.audiences SET deleted_at = now(), updated_at = now()
+             WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
+             RETURNING id, workspace_id, name, description, filter_expr::text AS filter_expr,
+                       version, created_by, created_at, updated_at, deleted_at",
+        )
+        .bind(workspace_id)
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.as_ref().map(row_to_audience))
+    }
+
+    /// Store an export snapshot against the audience version it materialized.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_audience_export(
+        &self,
+        workspace_id: Uuid,
+        audience_id: Uuid,
+        audience_version: i64,
+        format: &str,
+        row_count: i32,
+        restricted_excluded: i32,
+        content: &str,
+    ) -> anyhow::Result<Option<AudienceExportRecord>> {
+        let row = sqlx::query(
+            "INSERT INTO core.audience_exports
+                 (audience_id, audience_version, format, row_count, restricted_excluded, content)
+             SELECT a.id, $3, $4, $5, $6, $7
+             FROM core.audiences a
+             WHERE a.workspace_id = $1 AND a.id = $2 AND a.deleted_at IS NULL
+             RETURNING id, audience_id, audience_version, format, row_count,
+                       restricted_excluded, content, created_at",
+        )
+        .bind(workspace_id)
+        .bind(audience_id)
+        .bind(audience_version)
+        .bind(format)
+        .bind(row_count)
+        .bind(restricted_excluded)
+        .bind(content)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.as_ref().map(row_to_audience_export))
+    }
+
+    pub async fn get_audience_export(
+        &self,
+        workspace_id: Uuid,
+        audience_id: Uuid,
+        export_id: Uuid,
+    ) -> anyhow::Result<Option<AudienceExportRecord>> {
+        let row = sqlx::query(
+            "SELECT e.id, e.audience_id, e.audience_version, e.format, e.row_count, e.restricted_excluded,
+                    e.content, e.created_at
+             FROM core.audience_exports e
+             JOIN core.audiences a ON a.id = e.audience_id
+             WHERE a.workspace_id = $1 AND a.id = $2 AND e.id = $3
+               AND a.deleted_at IS NULL",
+        )
+        .bind(workspace_id)
+        .bind(audience_id)
+        .bind(export_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.as_ref().map(row_to_audience_export))
+    }
+
+    pub async fn list_audience_exports(
+        &self,
+        workspace_id: Uuid,
+        audience_id: Uuid,
+    ) -> anyhow::Result<Vec<AudienceExportRecord>> {
+        let rows = sqlx::query(
+            "SELECT e.id, e.audience_id, e.audience_version, e.format, e.row_count, e.restricted_excluded,
+                    e.content, e.created_at
+             FROM core.audience_exports e
+             JOIN core.audiences a ON a.id = e.audience_id
+             WHERE a.workspace_id = $1 AND a.id = $2 AND a.deleted_at IS NULL
+             ORDER BY e.created_at DESC, e.id DESC",
+        )
+        .bind(workspace_id)
+        .bind(audience_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(row_to_audience_export).collect())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8042,6 +8257,35 @@ fn row_to_webhook(row: &sqlx::postgres::PgRow) -> WebhookRecord {
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
         deleted_at: row.get("deleted_at"),
+    }
+}
+
+fn row_to_audience(row: &sqlx::postgres::PgRow) -> AudienceRecord {
+    let filter_json: String = row.get("filter_expr");
+    AudienceRecord {
+        id: row.get("id"),
+        workspace_id: row.get("workspace_id"),
+        name: row.get("name"),
+        description: row.get("description"),
+        filter: serde_json::from_str(&filter_json).unwrap_or(FilterExpr::And(Vec::new())),
+        version: row.get("version"),
+        created_by: row.get("created_by"),
+        created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
+        deleted_at: row.get("deleted_at"),
+    }
+}
+
+fn row_to_audience_export(row: &sqlx::postgres::PgRow) -> AudienceExportRecord {
+    AudienceExportRecord {
+        id: row.get("id"),
+        audience_id: row.get("audience_id"),
+        audience_version: row.get("audience_version"),
+        format: row.get("format"),
+        row_count: row.get("row_count"),
+        restricted_excluded: row.get("restricted_excluded"),
+        content: row.get("content"),
+        created_at: row.get("created_at"),
     }
 }
 

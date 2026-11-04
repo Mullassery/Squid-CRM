@@ -309,6 +309,16 @@ impl Db {
             .bind(&patterns)
             .execute(&mut *tx)
             .await?;
+            // Audience export snapshots hold rendered copies of people.
+            sqlx::query(
+                "DELETE FROM core.audience_exports e USING core.audiences a
+                  WHERE e.audience_id = a.id AND a.workspace_id = $1
+                    AND lower(e.content) LIKE ANY($2)",
+            )
+            .bind(workspace_id)
+            .bind(&patterns)
+            .execute(&mut *tx)
+            .await?;
         }
         tx.commit().await?;
         Ok(())

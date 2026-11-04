@@ -8449,3 +8449,142 @@ async fn custom_object_upsert_matches_unique_field() {
     let listed = send(&app, authorized("GET", "/rest/cohorts", &token, None)).await;
     assert_eq!(listed.body["totalCount"], 2, "body: {}", listed.body);
 }
+
+#[tokio::test]
+async fn audience_exports_leave_out_restricted_people_and_erasure_drops_snapshots() {
+    let app = test_app().await;
+    let (token, workspace) = signup(&app, &unique_email("aud-restrict")).await;
+    let workspace: uuid::Uuid = workspace.parse().unwrap();
+
+    let mut ids = Vec::new();
+    let emails = [
+        unique_email("keep"),
+        unique_email("restricted"),
+        unique_email("erased"),
+    ];
+    for (i, email) in emails.iter().enumerate() {
+        let created = send(
+            &app,
+            authorized(
+                "POST",
+                "/rest/people",
+                &token,
+                Some(person_body(&format!("P{i}"), "Aud", email)),
+            ),
+        )
+        .await;
+        assert_eq!(
+            created.status,
+            StatusCode::CREATED,
+            "body: {}",
+            created.body
+        );
+        let id = created.body["data"]["createPerson"]["id"]
+            .as_str()
+            .or_else(|| created.body["data"]["id"].as_str())
+            .expect("person id")
+            .to_string();
+        ids.push(id.parse::<uuid::Uuid>().unwrap());
+    }
+
+    let audience = send(
+        &app,
+        authorized(
+            "POST",
+            "/api/v1/audiences",
+            &token,
+            Some(json!({"name": "Engineers", "filter": {"JobTitle": {"Eq": "Engineer"}}})),
+        ),
+    )
+    .await;
+    assert_eq!(
+        audience.status,
+        StatusCode::CREATED,
+        "body: {}",
+        audience.body
+    );
+    let audience_id = audience.body["id"]
+        .as_str()
+        .expect("audience id")
+        .to_string();
+
+    let db = Db::connect(&database_url(), 2).await.unwrap();
+    db.dsr_restrict(workspace, &[ids[1]], &["all".to_string()], "req-restrict")
+        .await
+        .unwrap();
+
+    // The preview still lists the restricted person, flagged.
+    let preview = send(
+        &app,
+        authorized(
+            "GET",
+            &format!("/api/v1/audiences/{audience_id}/members"),
+            &token,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(preview.status, StatusCode::OK, "body: {}", preview.body);
+    assert_eq!(preview.body["restrictedOnPage"], 1);
+    let people = preview.body["data"]["people"].as_array().unwrap();
+    assert_eq!(people.len(), 3);
+    let flagged: Vec<&str> = people
+        .iter()
+        .filter(|p| p["processingRestricted"] == true)
+        .map(|p| p["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(flagged, vec![ids[1].to_string().as_str()]);
+
+    // The export leaves them out and records the count.
+    let export = send(
+        &app,
+        authorized(
+            "POST",
+            &format!("/api/v1/audiences/{audience_id}/exports"),
+            &token,
+            Some(json!({"format": "json"})),
+        ),
+    )
+    .await;
+    assert_eq!(export.status, StatusCode::CREATED, "body: {}", export.body);
+    assert_eq!(export.body["row_count"], 2, "body: {}", export.body);
+    assert_eq!(
+        export.body["restricted_excluded"], 1,
+        "body: {}",
+        export.body
+    );
+    let export_id = export.body["id"].as_str().unwrap().to_string();
+    let snapshot = send(
+        &app,
+        authorized(
+            "GET",
+            &format!("/api/v1/audiences/{audience_id}/exports/{export_id}"),
+            &token,
+            None,
+        ),
+    )
+    .await;
+    let content = snapshot.body["content"].as_str().unwrap();
+    assert!(content.contains(&ids[0].to_string()));
+    assert!(
+        !content.contains(&ids[1].to_string()),
+        "restricted person exported"
+    );
+    assert!(content.contains(&ids[2].to_string()));
+
+    // Erasing a person removes snapshots that hold a copy of them.
+    db.dsr_erase(workspace, &[ids[2]], &[], "req-erase")
+        .await
+        .unwrap();
+    let after = send(
+        &app,
+        authorized(
+            "GET",
+            &format!("/api/v1/audiences/{audience_id}/exports/{export_id}"),
+            &token,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(after.status, StatusCode::NOT_FOUND, "body: {}", after.body);
+}
