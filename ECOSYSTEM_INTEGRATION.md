@@ -82,7 +82,14 @@ Statuses: **VERIFIED** (executable evidence in this repository), **PARTIAL**
   Keys are scoped to a workspace, the request body is hashed, a completed
   response is replayed with `Idempotency-Replayed: true`, and a reused key with
   a different body returns `409 Conflict`. Keys expire; there is no
-  cross-workspace sharing.
+  cross-workspace sharing. This applies to custom-object routes
+  (`/rest/{customObject}`) too: their fallback handler is registered before the
+  middleware layers, so idempotency, CSRF, body-size limits, CORS, tracing and
+  correlation IDs wrap them exactly as they wrap the built-in objects
+  (regression test `custom_object_upsert_honours_idempotency_key`).
+- Upsert matches on record `id` only. A field marked `isUnique` in metadata is
+  not used as a match key, so a counterpart that wants replay-safe upserts must
+  send a stable `id` or an `Idempotency-Key`.
 
 ## E. Test commands and actual results
 

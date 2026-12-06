@@ -4554,6 +4554,56 @@ async fn custom_object_batch_upsert_updates_and_creates() {
 }
 
 #[tokio::test]
+async fn custom_object_upsert_honours_idempotency_key() {
+    // Custom objects are served by the router fallback. The fallback must sit
+    // under the idempotency/CSRF/body-limit layers like every other route, or a
+    // retried batch (ClusterAudienceKit segments, PyTagManager findings)
+    // silently creates duplicate rows.
+    let app = test_app().await;
+    let (token, _) = signup(&app, &unique_email("custom-idem")).await;
+    let created = send(
+        &app,
+        authorized(
+            "POST",
+            "/graphql",
+            &token,
+            Some(json!({
+                "query": "mutation { createOneObject(input: { object: { nameSingular: \"segment\", namePlural: \"segments\", labelSingular: \"Segment\", labelPlural: \"Segments\" } }) { id } }"
+            })),
+        ),
+    )
+    .await;
+    assert!(created.body["errors"].is_null(), "errors: {}", created.body);
+
+    let key = format!("segments-batch-{}", uuid::Uuid::new_v4().simple());
+    let body = json!([{ "name": "High value" }]);
+    let first = send(
+        &app,
+        authorized("POST", "/rest/segments/upsert", &token, Some(body.clone()))
+            .with_idempotency_key(&key),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::OK, "body: {}", first.body);
+    assert!(first.headers.get("idempotency-replayed").is_none());
+
+    let replay = send(
+        &app,
+        authorized("POST", "/rest/segments/upsert", &token, Some(body))
+            .with_idempotency_key(&key),
+    )
+    .await;
+    assert_eq!(replay.status, StatusCode::OK, "body: {}", replay.body);
+    assert_eq!(replay.headers["idempotency-replayed"], "true");
+    assert_eq!(
+        replay.body["data"]["segments"][0]["id"],
+        first.body["data"]["segments"][0]["id"]
+    );
+
+    let listed = send(&app, authorized("GET", "/rest/segments", &token, None)).await;
+    assert_eq!(listed.body["totalCount"], 1, "body: {}", listed.body);
+}
+
+#[tokio::test]
 async fn metadata_object_and_field_writes() {
     let app = test_app().await;
     let email = unique_email("metadata-writes");

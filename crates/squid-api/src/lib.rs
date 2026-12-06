@@ -346,6 +346,12 @@ pub fn app(state: AppState) -> Router {
             "/metadata",
             post(graphql::graphql_handler).get(graphql::graphql_playground),
         )
+        // Custom objects (/rest/<object>[/...]) are served by the fallback.
+        // It must be registered before the layers below; axum only wraps
+        // routes and fallbacks that already exist when `.layer` is called, so
+        // a later fallback would skip idempotency, CSRF, the body limit,
+        // CORS, tracing and correlation ids.
+        .fallback(rest::custom_rest_fallback)
         .layer(middleware::from_fn_with_state(
             state.clone(),
             idempotency_guard,
@@ -355,7 +361,6 @@ pub fn app(state: AppState) -> Router {
         .layer(TraceLayer::new_for_http())
         .layer(cors)
         .layer(middleware::from_fn(correlation_id))
-        .fallback(rest::custom_rest_fallback)
         .with_state(state)
 }
 
