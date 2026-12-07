@@ -1,0 +1,34 @@
+# Processing declaration (PyPrivacyCore format).
+#
+# This states what the software does with personal data as shipped. Values
+# starting with TODO are decisions for whoever deploys it: the controller, the
+# legitimate interests assessment, processors and transfer mechanisms. CI runs
+# `pyprivacycore validate privacy/`, which reports each TODO as a warning. A
+# deployment copies this file, fills the TODOs, defines the named retention
+# policies and runs `pyprivacycore validate --deployment`. A clean run means
+# the declaration is complete, not that the processing is lawful.
+
+processing_activities:
+  - id: squid_crm_records
+    repository: Squid-CRM
+    controller: "TODO(controller): who deploys Squid"
+    description: >-
+      CRM records of people and companies, with notes, tasks and activity.
+      Changes are sent to PyCustomerHub as signed webhooks. Data-subject
+      requests arrive from PyDSR (POST /api/dsr/tasks); erased emails and
+      phones cannot be re-created.
+    data_categories: [direct_identifier, contact, communications]
+    data_subject_categories: [customers, prospects, business_contacts]
+    purposes: [customer_service, customer_relationship_management]
+    legal_basis:
+      type: legitimate_interests
+      assessment_reference: "TODO(controller): legitimate interests assessment"
+    sources: [users, PyReverseETL, Voxora-Studio]
+    destinations: [PyCustomerHub, Voxora-Studio]
+    processors:
+      - {name: "TODO(controller): hosting provider", dpa_reference: "TODO(controller)"}
+    retention: {policy: squid_crm_records}
+    international_transfers: {possible: false}
+    profiling: {enabled: false}
+    security:
+      access_control: workspace roles and API keys
