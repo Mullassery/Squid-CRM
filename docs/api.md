@@ -138,7 +138,14 @@ Each resource also supports:
 
 Custom objects use the same REST fallback under `/rest/{objectNamePlural}` and
 `/rest/{objectNamePlural}/{id}`, with `/rest/{objectNamePlural}/upsert` for
-idempotent batch writes.
+idempotent batch writes. Each record in an upsert updates the row named by its
+`id`; without an `id`, it updates the oldest live row whose `isUnique` field
+(for example a segment key or a finding fingerprint) matches, and otherwise
+creates one. Send an `Idempotency-Key` to make a retried batch a replay.
+
+Companies can be filtered by domain, so a sync can find an existing company
+before choosing between create and `PATCH`:
+`GET /rest/companies?filter=domainName.primaryLinkUrl[eq]:"https://acme.test"`.
 
 ### Query parameters
 

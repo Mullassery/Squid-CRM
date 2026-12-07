@@ -1080,6 +1080,9 @@ pub async fn list_companies(
                     "searchVector",
                     "annualRevenue",
                     "annualRevenue.amountMicros",
+                    // Lets activation tools find an existing company by
+                    // domain before deciding between create and update.
+                    "domainName.primaryLinkUrl",
                 ],
             )
         })
@@ -3655,6 +3658,39 @@ pub async fn custom_rest_fallback(
                 })
                 .transpose()?;
             let values = custom_values(&object, &record);
+            // Without an id, match an existing record on any `isUnique` field
+            // the record carries, so re-sending the same logical record (a
+            // segment by key, a finding by fingerprint) updates it instead of
+            // creating a duplicate.
+            let id = match id {
+                Some(id) => Some(id),
+                None => {
+                    let mut matched = None;
+                    for (name, _, value) in &values {
+                        let unique = object
+                            .fields
+                            .iter()
+                            .any(|field| &field.name == name && field.is_unique);
+                        if !unique || value.is_null() {
+                            continue;
+                        }
+                        matched = state
+                            .db
+                            .find_custom_record_id_by_field(
+                                auth.workspace_id,
+                                &object.name_singular,
+                                name,
+                                value,
+                            )
+                            .await
+                            .map_err(AppError::Internal)?;
+                        if matched.is_some() {
+                            break;
+                        }
+                    }
+                    matched
+                }
+            };
             let result = if let Some(id) = id {
                 state
                     .db

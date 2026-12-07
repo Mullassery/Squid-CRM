@@ -4588,8 +4588,7 @@ async fn custom_object_upsert_honours_idempotency_key() {
 
     let replay = send(
         &app,
-        authorized("POST", "/rest/segments/upsert", &token, Some(body))
-            .with_idempotency_key(&key),
+        authorized("POST", "/rest/segments/upsert", &token, Some(body)).with_idempotency_key(&key),
     )
     .await;
     assert_eq!(replay.status, StatusCode::OK, "body: {}", replay.body);
@@ -8327,4 +8326,126 @@ async fn metadata_index_roles_and_permission_flags() {
     assert_eq!(deleted.status, StatusCode::OK, "body: {}", deleted.body);
     assert!(deleted.body["errors"].is_null(), "errors: {}", deleted.body);
     assert_eq!(deleted.body["data"]["deleteOneIndex"]["id"], index_id);
+}
+
+#[tokio::test]
+async fn companies_filter_by_domain() {
+    // PyReverseETL finds an existing company by domain before choosing
+    // between create and update.
+    let app = test_app().await;
+    let (token, _) = signup(&app, &unique_email("company-domain")).await;
+    for (name, domain) in [
+        ("Acme", "https://acme.test"),
+        ("Globex", "https://globex.test"),
+    ] {
+        let response = send(
+            &app,
+            authorized(
+                "POST",
+                "/rest/companies",
+                &token,
+                Some(json!({ "name": name, "domainName": { "primaryLinkUrl": domain } })),
+            ),
+        )
+        .await;
+        assert_eq!(
+            response.status,
+            StatusCode::CREATED,
+            "body: {}",
+            response.body
+        );
+    }
+
+    let found = send(
+        &app,
+        authorized(
+            "GET",
+            "/rest/companies?filter=domainName.primaryLinkUrl%5Beq%5D:%22https://acme.test%22",
+            &token,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(found.status, StatusCode::OK, "body: {}", found.body);
+    assert_eq!(found.body["totalCount"], 1, "body: {}", found.body);
+    assert_eq!(found.body["data"]["companies"][0]["name"], "Acme");
+}
+
+#[tokio::test]
+async fn custom_object_upsert_matches_unique_field() {
+    // Re-sending a logical record (a segment by key) without an `id` updates
+    // the row whose `isUnique` field matches instead of adding a duplicate.
+    let app = test_app().await;
+    let (token, _) = signup(&app, &unique_email("custom-unique")).await;
+    let created = send(
+        &app,
+        authorized(
+            "POST",
+            "/graphql",
+            &token,
+            Some(json!({
+                "query": "mutation { createOneObject(input: { object: { nameSingular: \"cohort\", namePlural: \"cohorts\", labelSingular: \"Cohort\", labelPlural: \"Cohorts\" } }) { id } }"
+            })),
+        ),
+    )
+    .await;
+    assert!(created.body["errors"].is_null(), "errors: {}", created.body);
+    let object_id = created.body["data"]["createOneObject"]["id"]
+        .as_str()
+        .expect("object id")
+        .to_string();
+    let field = send(
+        &app,
+        authorized(
+            "POST",
+            "/graphql",
+            &token,
+            Some(json!({
+                "query": "mutation($input: CreateOneFieldMetadataInput!) { createOneField(input: $input) { id isUnique } }",
+                "variables": { "input": { "field": {
+                    "type": "TEXT", "name": "segmentKey", "label": "Segment key",
+                    "isUnique": true, "objectMetadataId": object_id
+                } } }
+            })),
+        ),
+    )
+    .await;
+    assert!(field.body["errors"].is_null(), "errors: {}", field.body);
+    assert_eq!(field.body["data"]["createOneField"]["isUnique"], true);
+
+    let first = send(
+        &app,
+        authorized(
+            "POST",
+            "/rest/cohorts/upsert",
+            &token,
+            Some(json!([{ "name": "Champions", "segmentKey": "champions" }])),
+        ),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::OK, "body: {}", first.body);
+    let first_id = first.body["data"]["cohorts"][0]["id"].clone();
+
+    let second = send(
+        &app,
+        authorized(
+            "POST",
+            "/rest/cohorts/upsert",
+            &token,
+            Some(json!([
+                { "name": "Champions (renamed)", "segmentKey": "champions" },
+                { "name": "At risk", "segmentKey": "at_risk" }
+            ])),
+        ),
+    )
+    .await;
+    assert_eq!(second.status, StatusCode::OK, "body: {}", second.body);
+    assert_eq!(second.body["data"]["cohorts"][0]["id"], first_id);
+    assert_eq!(
+        second.body["data"]["cohorts"][0]["name"],
+        "Champions (renamed)"
+    );
+
+    let listed = send(&app, authorized("GET", "/rest/cohorts", &token, None)).await;
+    assert_eq!(listed.body["totalCount"], 2, "body: {}", listed.body);
 }

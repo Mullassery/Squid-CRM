@@ -167,6 +167,9 @@ pub fn company_value(company: &Company, field: &str) -> Option<SortValue> {
         "updatedAt" => Some(SortValue::Time(company.updated_at)),
         "deletedAt" => company.deleted_at.map(SortValue::Time),
         "name" => company.name.clone().map(SortValue::Text),
+        "domainName.primaryLinkUrl" => Some(SortValue::Text(
+            company.domain_name.primary_link_url.clone(),
+        )),
         "position" => Some(SortValue::Number(company.position)),
         "accountOwnerId" => company.account_owner_id.map(text),
         "searchVector" => company.search_vector.clone().map(SortValue::Text),

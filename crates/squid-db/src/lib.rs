@@ -4609,6 +4609,36 @@ impl Db {
         Ok(row.map(|row| row.get("record")))
     }
 
+    /// Id of the live record whose `field` equals `value` (compared as JSON
+    /// text), for upserts that match on an `isUnique` field.
+    pub async fn find_custom_record_id_by_field(
+        &self,
+        workspace_id: Uuid,
+        object_name: &str,
+        field: &str,
+        value: &serde_json::Value,
+    ) -> anyhow::Result<Option<Uuid>> {
+        assert_valid_identifier(object_name)?;
+        assert_valid_identifier(field)?;
+        let schema = Self::workspace_schema_name(workspace_id);
+        assert_valid_schema(&schema)?;
+        let table = quote_identifier(object_name);
+        let text = match value {
+            serde_json::Value::String(text) => text.clone(),
+            other => other.to_string(),
+        };
+        let id: Option<Uuid> = sqlx::query_scalar(&format!(
+            "SELECT id FROM {schema}.{table} t
+             WHERE deleted_at IS NULL AND to_jsonb(t) ->> $1 = $2
+             ORDER BY created_at ASC, id ASC LIMIT 1"
+        ))
+        .bind(field)
+        .bind(text)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(id)
+    }
+
     pub async fn create_custom_record(
         &self,
         workspace_id: Uuid,
