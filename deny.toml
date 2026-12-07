@@ -1,5 +1,15 @@
 [advisories]
 db-urls = ["https://github.com/rustsec/advisory-db"]
+# Accepted "unmaintained" advisories. Neither reports a vulnerability, and
+# neither crate has a maintained drop-in successor yet: chrono is used for
+# every timestamp in the API, database rows and GraphQL scalars, and
+# chrono-tz for workspace time zones. Revisit when a successor is chosen or
+# a vulnerability is published (cargo audit still fails on vulnerabilities).
+# Accepted 2026-12-07.
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; no fixed release or drop-in successor; no known vulnerability" },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained; no fixed release or drop-in successor; no known vulnerability" },
+]
 
 [licenses]
 allow = [
