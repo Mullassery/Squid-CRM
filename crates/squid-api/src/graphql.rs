@@ -194,10 +194,7 @@ fn search_filter_matches(
             return false;
         }
     }
-    if filter.deleted_at.is_some() {
-        return false;
-    }
-    true
+    filter.deleted_at.is_none()
 }
 
 #[derive(Debug, Clone, SimpleObject)]
