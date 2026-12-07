@@ -28,8 +28,21 @@ pub enum AppError {
     Internal(#[from] anyhow::Error),
 }
 
+/// Message of the error the database layer returns when a person's email or
+/// phone belongs to someone erased under a data-subject request.
+pub const ERASED_SUBJECT: &str =
+    "This person was erased under a data-subject request and cannot be re-created";
+
 impl AppError {
+    /// An erased person was about to be re-created: reported as 409.
+    fn is_erased_subject(&self) -> bool {
+        matches!(self, AppError::Internal(e) if e.to_string() == ERASED_SUBJECT)
+    }
+
     pub fn status_code(&self) -> StatusCode {
+        if self.is_erased_subject() {
+            return StatusCode::CONFLICT;
+        }
         match self {
             AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
             AppError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
@@ -42,6 +55,9 @@ impl AppError {
     }
 
     pub fn public_message(&self) -> &str {
+        if self.is_erased_subject() {
+            return ERASED_SUBJECT;
+        }
         match self {
             AppError::BadRequest(m)
             | AppError::Unauthorized(m)
@@ -64,6 +80,9 @@ impl AppError {
 
     /// GraphQL error extension code (all variants get one).
     pub fn graphql_code(&self) -> &'static str {
+        if self.is_erased_subject() {
+            return "CONFLICT";
+        }
         match self {
             AppError::BadRequest(_) => "BAD_USER_INPUT",
             AppError::Unauthorized(_) => "UNAUTHENTICATED",

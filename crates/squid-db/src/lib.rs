@@ -32,6 +32,9 @@ use squid_core::{
 use squid_core::{RolePatch, RoleRecord, RoleWrite, WebhookRecord};
 use uuid::Uuid;
 
+pub mod dsr;
+pub use dsr::{DsrSubject, ErasedSubject};
+
 const PERMISSION_FLAG_KEYS: &[&str] = &[
     "API_KEYS_AND_WEBHOOKS",
     "WORKSPACE",
@@ -98,6 +101,7 @@ const CORE_WEBHOOK_DELIVERIES_SQL: &str =
 const CORE_WEBHOOK_DELIVERY_REPLAY_SQL: &str =
     include_str!("../migrations/core/0013_webhook_delivery_replay.sql");
 const CORE_JOBS_SQL: &str = include_str!("../migrations/core/0014_jobs.sql");
+const CORE_DSR_SQL: &str = include_str!("../migrations/core/0016_dsr.sql");
 
 #[derive(Debug, Clone)]
 pub struct WebhookDeliveryRecord {
@@ -504,6 +508,7 @@ impl Db {
             CORE_WEBHOOK_DELIVERIES_SQL,
             CORE_WEBHOOK_DELIVERY_REPLAY_SQL,
             CORE_JOBS_SQL,
+            CORE_DSR_SQL,
         ] {
             result = sqlx::raw_sql(ddl).execute(&mut *conn).await.map(|_| ());
             if result.is_err() {
@@ -1615,6 +1620,11 @@ impl Db {
 
         let links = input.linkedin_link.clone().unwrap_or_default();
         let phones = input.phones.clone().unwrap_or_default();
+        let emails: Vec<&str> = std::iter::once(input.emails.primary_email.as_str())
+            .chain(input.emails.additional_emails.iter().map(String::as_str))
+            .collect();
+        self.ensure_not_erased(workspace_id, &emails, &dsr::phone_values(&phones))
+            .await?;
         let actor = Actor::default();
         let search_vector = build_search_vector(
             &input.name.first_name,
@@ -1710,6 +1720,11 @@ impl Db {
             MaybeUndefined::Null => None,
             MaybeUndefined::Undefined => current.company_id,
         };
+        let all_emails: Vec<&str> = std::iter::once(emails.primary_email.as_str())
+            .chain(emails.additional_emails.iter().map(String::as_str))
+            .collect();
+        self.ensure_not_erased(workspace_id, &all_emails, &dsr::phone_values(&phones))
+            .await?;
         let search_vector = build_search_vector(
             &name.first_name,
             &name.last_name,

@@ -197,6 +197,30 @@ and the ADRs in [`docs/adr/`](./docs/adr).
 See [`docs/api.md`](./docs/api.md) for request/response shapes and the full
 operation list.
 
+## Data-subject requests
+
+Squid carries out its part of GDPR data-subject requests sent by [PyDSR](https://github.com/Mullassery/PyDSR). PyDSR posts a signed `dsr-task.v1` to `POST /api/dsr/tasks?workspace_id=<uuid>`:
+
+- **Signature:** the `X-DSR-Signature` header carries an HMAC under `SQUID_DSR_SECRET`. Signatures older than 5 minutes are rejected.
+- **Authentication:** the route needs no API key, because it authenticates by signature. If `SQUID_DSR_SECRET` is unset, it answers 503.
+- **Finding the subject:** people are matched by email (primary or additional, case-insensitive), phone number, or a `squid_person_id` identifier. Soft-deleted people are included, because a soft delete still holds their data.
+
+| Request | What Squid does |
+|---|---|
+| `access`, `portability` | Returns the subject's data as JSON: the person, notes and tasks about them, opportunities where they are the point of contact, and restrictions. |
+| `rectification` | Sets `name_first`, `name_last`, `primary_email`, `job_title` or `avatar_url`. Any other key fails without changing anything. |
+| `erasure` | Hard-deletes the subject's data in one transaction. Covers the person, notes and tasks about only them, links from notes and tasks about others, the point-of-contact reference, webhook deliveries and cached idempotent responses that mention them. Then records hashes of their emails and phone numbers in `core.erased_subjects`. |
+| `restriction`, `objection` | Records an Art. 18 restriction (`all`) or an Art. 21 objection (`direct_marketing` by default) in `core.processing_restrictions`. `Db::restricted_person_ids` lists these people for anything that activates them. |
+
+After an erasure, creating or updating a person with an erased email or phone fails with 409 in REST (CONFLICT in GraphQL). This applies to imports too, so an import or sync cannot bring the person back.
+
+Some data is outside the endpoint's reach:
+
+- **Uploaded files:** files such as avatars in object storage are not removed.
+- **Backups:** they expire under their own retention settings.
+
+Each task is recorded in `core.dsr_task_log` with ids, type, outcome and count only.
+
 ## Security
 
 | Control | Implementation |

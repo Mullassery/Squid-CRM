@@ -2726,6 +2726,7 @@ dependencies = [
  "sha2 0.11.3",
  "sqlx",
  "squid-core",
+ "thiserror",
  "tokio",
  "tracing",
  "uuid",

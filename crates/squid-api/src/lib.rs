@@ -3,6 +3,7 @@
 
 pub mod auth;
 pub mod current_user;
+pub mod dsr;
 pub mod filtering;
 pub mod graphql;
 pub mod group_by;
@@ -218,6 +219,7 @@ pub fn app(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(rest::healthz))
         .route("/openapi.json", get(openapi::spec))
+        .route("/api/dsr/tasks", post(dsr::task))
         .route("/client-config", get(rest::client_config))
         .route(
             "/rest/people",
