@@ -7550,7 +7550,7 @@ async fn webhook_retries_transient_failure_with_stable_event_id() {
     assert_eq!(second.1["x-squid-attempt"], "2");
     assert_eq!(first.1["idempotency-key"], second.1["idempotency-key"]);
 
-    use hmac::{Hmac, Mac};
+    use hmac::{Hmac, KeyInit, Mac};
     use sha2::Sha256;
     let expected = {
         let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();

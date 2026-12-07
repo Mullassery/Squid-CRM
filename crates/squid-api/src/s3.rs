@@ -2,7 +2,7 @@
 
 use anyhow::Context;
 use chrono::Utc;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use squid_core::S3Config;
 
