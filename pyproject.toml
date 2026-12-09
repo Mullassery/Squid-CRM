@@ -1,0 +1,24 @@
+# Root copy of python/pyproject.toml so `pip install git+<repo>` works from the repo root.
+# Paths differ; [project] must match: scripts/sync_root_pyproject.py checks it.
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "squid-crm"
+version = "0.3.1"
+description = "Python client for the Squid CRM REST and GraphQL APIs"
+readme = "python/README.md"
+requires-python = ">=3.9"
+license = "AGPL-3.0-only"
+authors = [{ name = "Squid-CRM contributors" }]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Operating System :: OS Independent",
+]
+
+[project.urls]
+Repository = "https://github.com/Mullassery/Squid-CRM"
+
+[tool.setuptools.packages.find]
+where = ["python/src"]
