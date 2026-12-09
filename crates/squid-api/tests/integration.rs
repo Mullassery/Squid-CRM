@@ -8729,3 +8729,77 @@ async fn retention_plan_purges_old_soft_deleted_people_and_snapshots() {
     .unwrap();
     assert!(logged >= 2);
 }
+
+#[tokio::test]
+async fn restore_replay_erases_people_erased_after_the_backup() {
+    // A restored backup still holds someone erased since it was taken; the
+    // replay puts the tombstone back and erases them again.
+    let app = test_app().await;
+    let (token, workspace) = signup(&app, &unique_email("replay")).await;
+    let workspace: uuid::Uuid = workspace.parse().unwrap();
+    let email = unique_email("replay-person");
+    let created = send(
+        &app,
+        authorized(
+            "POST",
+            "/rest/people",
+            &token,
+            Some(person_body("Re", "Play", &email)),
+        ),
+    )
+    .await;
+    assert_eq!(
+        created.status,
+        StatusCode::CREATED,
+        "body: {}",
+        created.body
+    );
+    let db = Db::connect(&database_url(), 2).await.unwrap();
+    let schema = Db::workspace_schema_name(workspace);
+    let count = |db: &Db| {
+        let sql = format!("SELECT COUNT(*) FROM {schema}.person WHERE primary_email = $1");
+        let pool = db.pool.clone();
+        let email = email.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(&sql)
+                .bind(email)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(count(&db).await, 1);
+    assert!(!db
+        .resurfaced_people()
+        .await
+        .unwrap()
+        .contains_key(&workspace));
+
+    let hash = squid_db::dsr::subject_hash(workspace, "email", &email.to_uppercase());
+    let tombstones = vec![(
+        workspace,
+        "email".to_string(),
+        hash,
+        "dsr_replay".to_string(),
+    )];
+    let erased = db.replay_erasures(&tombstones).await.unwrap();
+    assert!(erased >= 1);
+    assert_eq!(count(&db).await, 0);
+    assert!(!db
+        .resurfaced_people()
+        .await
+        .unwrap()
+        .contains_key(&workspace));
+    // Re-creating the person is refused, as after any erasure.
+    let again = send(
+        &app,
+        authorized(
+            "POST",
+            "/rest/people",
+            &token,
+            Some(person_body("Re", "Play", &email)),
+        ),
+    )
+    .await;
+    assert_ne!(again.status, StatusCode::CREATED);
+}

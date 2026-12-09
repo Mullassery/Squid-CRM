@@ -262,7 +262,44 @@ pyprivacycore retention-plan privacy/retention-targets.yaml --retention retentio
 
 - **Gaps.** A `REVIEW` item (no matching rule) changes nothing.
 - **Evidence.** Each applied item is logged in `core.retention_runs` with target, action, rule, cutoff and row count.
-- **Live records.** Records that are not soft-deleted are not touched. Run the command from cron; Squid does not schedule it.
+- **Live records.** Records that are not soft-deleted are not touched. Run the command from cron or from `squid-server schedule` (below).
+
+## Operations: backups, config, checks and the scheduler
+
+`squid-server` runs these and exits; reports go to stdout with counts and
+outcome codes only, and each run is logged in `core.ops_runs`.
+
+| Command | What it does |
+|---|---|
+| `squid-server backup --dir D [--keep-days N] [--unencrypted]` | `pg_dump` of every workspace (custom format), encrypted with AES-256-GCM using `SQUID_BACKUP_KEY` (32 bytes, base64), mode `0600`. Deletes backups older than `--keep-days`; the newest always stays. The password reaches `pg_dump` through the environment |
+| `squid-server restore FILE --yes` | `pg_restore --clean` in one transaction, migrations, then re-applies every erasure tombstone the replaced database held: people in the backup who match one are erased again |
+| `squid-server config-export [--workspace ID] [--out F]` | Roles and permission flags, views (fields, filters, sorts, groups), webhooks and audiences as YAML (`squid-config.v1`), plus workspaces and object, field and index metadata for reference. Webhook secrets and other secret fields are `<redacted>`. No records |
+| `squid-server config-import F [--dry-run]` | Upserts roles, views, webhooks and audiences by `id` in one transaction. Workspaces and metadata are skipped: their schemas and columns are created only by the API. A `<redacted>` value keeps the stored one; `secret_env: NAME` reads it from the environment |
+| `squid-server privacy-check [--backup-dir D] [--plan P]` | GDPR data checks below; exits `1` if any fails |
+| `squid-server schedule F [--once \| --run NAME]` | Runs jobs from a `squid-schedule.v1` file: forever, once for what is due (for cron), or one job now. `docker compose` runs it as the `scheduler` service |
+
+**Many workspaces.** `pg_dump` takes a lock on every table in one
+transaction, and each workspace has its own schema. With thousands of
+workspaces, raise `max_locks_per_transaction` on the server (roughly the
+number of tables divided by `max_connections`) or the dump fails with "out
+of shared memory".
+
+**Privacy check.** It measures this deployment's data; it does not make or
+certify anything compliant.
+
+| Check | Fails or warns when |
+|---|---|
+| `erased_people_absent` | A person's email or phone matches an erasure tombstone (fail) |
+| `dsr_within_deadline` | A request has been `pending` for more than 30 days (fail) |
+| `webhooks_use_https` | A webhook sends records over plain HTTP (warn) |
+| `retention_applied` | Rows are past their retention cutoff (warn; needs a plan) |
+| `backup_recent`, `backup_encrypted`, `backup_retention` | No backup in 36 hours, any unencrypted backup (fail), or backups older than the keep period (warn) |
+
+**Scheduler.** Jobs are `backup`, `retention`, `config-export`,
+`privacy-check` and `command` (another tool, e.g. `pyprivacycore breach
+check`; its exit code is the outcome). See
+[`deploy/squid-schedule.example.yaml`](deploy/squid-schedule.example.yaml).
+`every` takes `s`, `m`, `h` or `d`; `at: "HH:MM"` (UTC) pins daily jobs.
 
 ## Security
 

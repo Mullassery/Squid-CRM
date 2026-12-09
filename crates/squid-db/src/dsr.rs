@@ -388,6 +388,99 @@ impl Db {
 /// Hard-delete people from a workspace with the notes and tasks only about
 /// them, and unlink them from the rest. Used by erasure and by retention
 /// (people soft-deleted before the retention cutoff).
+/// An erasure tombstone: workspace, kind, hash, request id.
+pub type Tombstone = (Uuid, String, String, String);
+
+impl Db {
+    pub async fn erasure_tombstones(&self) -> anyhow::Result<Vec<Tombstone>> {
+        Ok(sqlx::query_as(
+            "SELECT workspace_id, kind, value_hash, request_id FROM core.erased_subjects",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// People, live or soft-deleted, whose email or phone matches an
+    /// erasure tombstone of their workspace. Ids only.
+    pub async fn resurfaced_people(
+        &self,
+    ) -> anyhow::Result<std::collections::BTreeMap<Uuid, Vec<Uuid>>> {
+        let workspaces: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT DISTINCT e.workspace_id FROM core.erased_subjects e
+               JOIN information_schema.tables t
+                 ON t.table_schema = 'workspace_' || replace(e.workspace_id::text, '-', '')
+                AND t.table_name = 'person'",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = std::collections::BTreeMap::new();
+        for workspace_id in workspaces {
+            let schema = Self::workspace_schema_name(workspace_id);
+            assert_valid_schema(&schema)?;
+            let erased: BTreeSet<(String, String)> = sqlx::query_as(
+                "SELECT kind, value_hash FROM core.erased_subjects WHERE workspace_id = $1",
+            )
+            .bind(workspace_id)
+            .fetch_all(&self.pool)
+            .await?
+            .into_iter()
+            .collect();
+            let people: Vec<(Uuid, String, Vec<String>, Value)> = sqlx::query_as(&format!(
+                "SELECT id, primary_email, additional_emails, phones FROM {schema}.person"
+            ))
+            .fetch_all(&self.pool)
+            .await?;
+            let mut found = Vec::new();
+            for (id, primary, additional, phones) in people {
+                let mut keys: Vec<(String, String)> = std::iter::once(&primary)
+                    .chain(additional.iter())
+                    .filter(|e| !e.trim().is_empty())
+                    .map(|e| ("email".to_string(), subject_hash(workspace_id, "email", e)))
+                    .collect();
+                if let Ok(phones) = serde_json::from_value::<Phones>(phones) {
+                    for p in phone_values(&phones) {
+                        keys.push(("phone".into(), subject_hash(workspace_id, "phone", &p)));
+                    }
+                }
+                if keys.iter().any(|k| erased.contains(k)) {
+                    found.push(id);
+                }
+            }
+            if !found.is_empty() {
+                out.insert(workspace_id, found);
+            }
+        }
+        Ok(out)
+    }
+
+    /// After a restore: put back tombstones the replaced database held and
+    /// erase anyone in the restored data who matches one. Returns how many
+    /// people were erased.
+    pub async fn replay_erasures(&self, tombstones: &[Tombstone]) -> anyhow::Result<usize> {
+        for (workspace_id, kind, hash, request_id) in tombstones {
+            // A workspace missing from the backup has no people to match.
+            sqlx::query(
+                "INSERT INTO core.erased_subjects (workspace_id, kind, value_hash, request_id)
+                 SELECT $1, $2, $3, $4 WHERE EXISTS (SELECT 1 FROM core.workspaces WHERE id = $1)
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(workspace_id)
+            .bind(kind)
+            .bind(hash)
+            .bind(request_id)
+            .execute(&self.pool)
+            .await?;
+        }
+        let mut total = 0;
+        for (workspace_id, people) in self.resurfaced_people().await? {
+            total += people.len();
+            self.dsr_erase(workspace_id, &people, &[], "restore-replay")
+                .await?;
+        }
+        Ok(total)
+    }
+}
+
 pub(crate) async fn purge_people(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     schema: &str,

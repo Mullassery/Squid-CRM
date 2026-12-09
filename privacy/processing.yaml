@@ -35,4 +35,4 @@ processing_activities:
     profiling: {enabled: false}
     security:
       access_control: workspace roles and API keys
-      encryption_at_rest: "TODO(controller): PostgreSQL storage encryption is a deployment setting"
+      encryption_at_rest: "TODO(controller): PostgreSQL storage encryption is a deployment setting (backups written by squid-server backup are AES-256-GCM encrypted)"

@@ -1,3 +1,5 @@
+mod ops;
+
 use anyhow::Context;
 use squid_api::{app, AppState};
 use squid_core::Config;
@@ -6,7 +8,7 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // The retention subcommand prints its report on stdout; logs go to stderr.
+    // The retention and ops subcommands print reports on stdout; logs go to stderr.
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -24,8 +26,16 @@ async fn main() -> anyhow::Result<()> {
         .context("failed to apply core migrations")?;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) == Some("retention") {
-        return retention(&db, &args[1..]).await;
+    match args.first().map(String::as_str) {
+        Some("retention") => return retention(&db, &args[1..]).await,
+        Some(
+            cmd @ ("backup" | "restore" | "config-export" | "config-import" | "privacy-check"
+            | "schedule"),
+        ) => {
+            let code = ops::run(&db.pool, &config.database_url, cmd, &args[1..]).await?;
+            std::process::exit(code);
+        }
+        _ => {}
     }
 
     let bind_addr = config.bind_addr.clone();

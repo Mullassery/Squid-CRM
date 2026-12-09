@@ -1,0 +1,35 @@
+# squid-server schedule deploy/squid-schedule.example.yaml
+# Times are UTC. Each run is logged in core.ops_runs (counts and outcomes only).
+schema: squid-schedule.v1
+jobs:
+  - name: nightly-backup
+    run: backup
+    every: 1d
+    at: "02:00"
+    with: {dir: /backups, keep_days: 14}
+
+  # Retention periods are the deployment's decision (PyPrivacyCore policy file).
+  - name: retention
+    run: retention
+    every: 1d
+    at: "03:00"
+    with:
+      targets: /etc/squid/privacy/retention-targets.yaml
+      policy: /etc/squid/retention.yaml
+
+  - name: config-snapshot
+    run: config-export
+    every: 1h
+    with: {out: /backups/squid-config.yaml}
+
+  - name: privacy-check
+    run: privacy-check
+    every: 1d
+    at: "06:00"
+    with: {backup_dir: /backups, backup_keep_days: 14}
+
+  - name: breach-deadlines
+    run: command
+    every: 1h
+    with:
+      argv: [pyprivacycore, breach, check, /etc/squid/breaches.yaml]
