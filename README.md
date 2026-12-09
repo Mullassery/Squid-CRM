@@ -197,6 +197,27 @@ and the ADRs in [`docs/adr/`](./docs/adr).
 See [`docs/api.md`](./docs/api.md) for request/response shapes and the full
 operation list.
 
+## Audiences
+
+An audience is a named person filter, stored as the same filter AST the REST
+query engine compiles, so membership never disagrees with `/rest/people`.
+Membership is not stored; it is evaluated each time.
+
+| Route | What it does |
+|---|---|
+| `POST/GET /api/v1/audiences`, `GET/PATCH/DELETE /api/v1/audiences/{id}` | Create, list, read, update (a changed filter bumps `version`) and soft-delete audiences |
+| `GET /api/v1/audiences/{id}/members` | Live preview, paginated; each person carries `processingRestricted` |
+| `POST /api/v1/audiences/{id}/exports` | Snapshot as `json`, `jsonl` or `csv`, recorded with the audience `version` |
+| `GET /api/v1/audiences/{id}/exports[/{exportId}]` | List snapshots, or fetch one (CSV as a download) |
+
+People with a restriction or objection from a data-subject request
+(`core.processing_restrictions`) are left out of every export. The snapshot
+records how many in `restricted_excluded` (a count, no ids). The preview still
+shows them, flagged, so an operator can see why an export is smaller.
+
+Snapshots hold copies of personal data. Erasure deletes any snapshot that
+contains the erased person; there is no automatic expiry for the rest yet.
+
 ## Data-subject requests
 
 Squid carries out its part of GDPR data-subject requests sent by [PyDSR](https://github.com/Mullassery/PyDSR). PyDSR posts a signed `dsr-task.v1` to `POST /api/dsr/tasks?workspace_id=<uuid>`:
@@ -209,8 +230,8 @@ Squid carries out its part of GDPR data-subject requests sent by [PyDSR](https:/
 |---|---|
 | `access`, `portability` | Returns the subject's data as JSON: the person, notes and tasks about them, opportunities where they are the point of contact, and restrictions. |
 | `rectification` | Sets `name_first`, `name_last`, `primary_email`, `job_title` or `avatar_url`. Any other key fails without changing anything. |
-| `erasure` | Hard-deletes the subject's data in one transaction. Covers the person, notes and tasks about only them, links from notes and tasks about others, the point-of-contact reference, webhook deliveries and cached idempotent responses that mention them. Then records hashes of their emails and phone numbers in `core.erased_subjects`. |
-| `restriction`, `objection` | Records an Art. 18 restriction (`all`) or an Art. 21 objection (`direct_marketing` by default) in `core.processing_restrictions`. `Db::restricted_person_ids` lists these people for anything that activates them. |
+| `erasure` | Hard-deletes the subject's data in one transaction. Covers the person, notes and tasks about only them, links from notes and tasks about others, the point-of-contact reference, webhook deliveries, cached idempotent responses and audience export snapshots that mention them. Then records hashes of their emails and phone numbers in `core.erased_subjects`. |
+| `restriction`, `objection` | Records an Art. 18 restriction (`all`) or an Art. 21 objection (`direct_marketing` by default) in `core.processing_restrictions`. Audience exports leave these people out (see [Audiences](#audiences)). |
 
 After an erasure, creating or updating a person with an erased email or phone fails with 409 in REST (CONFLICT in GraphQL). This applies to imports too, so an import or sync cannot bring the person back.
 
@@ -220,6 +241,28 @@ Some data is outside the endpoint's reach:
 - **Backups:** they expire under their own retention settings.
 
 Each task is recorded in `core.dsr_task_log` with ids, type, outcome and count only.
+
+## Retention
+
+How long Squid keeps data is the deployment's decision; Squid applies it.
+[`privacy/retention-targets.yaml`](privacy/retention-targets.yaml) lists what
+Squid can clean up. [PyPrivacyCore](https://github.com/Mullassery/PyPrivacyCore)
+turns the deployment's retention policy into a plan with a cutoff for each target:
+
+```bash
+pyprivacycore retention-plan privacy/retention-targets.yaml --retention retention.yaml \
+  | squid-server retention            # add --dry-run to count without changing anything
+```
+
+| Target | Deleted at or before the cutoff |
+|---|---|
+| `audience_exports` | Export snapshots, by `created_at` |
+| `webhook_deliveries` | Delivery log rows with their request bodies, by `created_at`. Pending deliveries are kept |
+| `deleted_people` | People soft-deleted before the cutoff, by `deleted_at`. Hard-deleted with the notes and tasks only about them, as erasure does, but no hashes are kept |
+
+- **Gaps.** A `REVIEW` item (no matching rule) changes nothing.
+- **Evidence.** Each applied item is logged in `core.retention_runs` with target, action, rule, cutoff and row count.
+- **Live records.** Records that are not soft-deleted are not touched. Run the command from cron; Squid does not schedule it.
 
 ## Security
 

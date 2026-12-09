@@ -6,10 +6,12 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // The retention subcommand prints its report on stdout; logs go to stderr.
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
+        .with_writer(std::io::stderr)
         .init();
 
     let config = Config::from_env().map_err(anyhow::Error::msg)?;
@@ -20,6 +22,11 @@ async fn main() -> anyhow::Result<()> {
     db.migrate()
         .await
         .context("failed to apply core migrations")?;
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("retention") {
+        return retention(&db, &args[1..]).await;
+    }
 
     let bind_addr = config.bind_addr.clone();
     let state = AppState::new(db, config);
@@ -38,6 +45,37 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("server error")?;
 
+    Ok(())
+}
+
+/// `squid-server retention [--dry-run] [plan.json]`: apply a PyPrivacyCore
+/// retention-plan.v1 (stdin by default) and print counts as JSON.
+async fn retention(db: &Db, args: &[String]) -> anyhow::Result<()> {
+    use std::io::Read;
+    let dry_run = args.iter().any(|a| a == "--dry-run");
+    let text = match args.iter().find(|a| !a.starts_with("--")) {
+        Some(path) => std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?,
+        None => {
+            let mut buf = String::new();
+            std::io::stdin().read_to_string(&mut buf)?;
+            buf
+        }
+    };
+    let plan: squid_db::retention::Plan =
+        serde_json::from_str(&text).context("not a retention-plan.v1 JSON document")?;
+    if let Err(e) = squid_db::retention::validate(&plan) {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    }
+    let results = db.apply_retention_plan(&plan, dry_run).await?;
+    let report = serde_json::json!({
+        "schema": "retention-run.v1",
+        "repository": "Squid-CRM",
+        "dry_run": dry_run,
+        "at": chrono::Utc::now(),
+        "results": results,
+    });
+    println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }
 

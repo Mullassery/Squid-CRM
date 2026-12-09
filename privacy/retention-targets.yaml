@@ -1,0 +1,33 @@
+# What Squid can clean up under the deployment's retention policy
+# (PyPrivacyCore retention-targets.v1). The deployment's retention file sets
+# the periods;
+#   pyprivacycore retention-plan privacy/retention-targets.yaml --retention <file> \
+#     | squid-server retention
+# applies them (crates/squid-db/src/retention.rs, which checks this list).
+schema: retention-targets.v1
+repository: Squid-CRM
+activity: squid_crm_records
+policy: squid_crm_records
+targets:
+  - id: audience_exports
+    description: Stored audience export snapshots (rendered CSV or JSON of members).
+    data_category: contact
+    purpose: customer_relationship_management
+    clock: core.audience_exports.created_at
+    actions: [DELETE]
+  - id: webhook_deliveries
+    description: >-
+      Webhook delivery log with request bodies. Pending deliveries are
+      left alone.
+    data_category: contact
+    purpose: customer_relationship_management
+    clock: core.webhook_deliveries.created_at
+    actions: [DELETE]
+  - id: deleted_people
+    description: >-
+      People soft-deleted in the CRM. A soft delete still holds their data;
+      this hard-deletes them with the notes and tasks only about them.
+    data_category: direct_identifier
+    purpose: customer_relationship_management
+    clock: person.deleted_at
+    actions: [DELETE]

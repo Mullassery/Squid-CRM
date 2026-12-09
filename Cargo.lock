@@ -2738,6 +2738,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "chrono",
+ "serde_json",
  "squid-api",
  "squid-core",
  "squid-db",
