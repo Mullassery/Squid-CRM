@@ -231,45 +231,7 @@ impl Db {
         .await?;
 
         if !people.is_empty() {
-            // Notes and tasks about only these people go with them; links
-            // from notes and tasks about others are removed.
-            for (item, target, key) in [
-                ("note", "note_target", "note_id"),
-                ("task", "task_target", "task_id"),
-            ] {
-                sqlx::query(&format!(
-                    "DELETE FROM {schema}.{item} WHERE id IN (
-                        SELECT {key} FROM {schema}.{target} WHERE target_person_id = ANY($1)
-                     ) AND NOT EXISTS (
-                        SELECT 1 FROM {schema}.{target} o WHERE o.{key} = {schema}.{item}.id
-                          AND (o.target_person_id IS NULL OR o.target_person_id <> ALL($1))
-                     )"
-                ))
-                .bind(people)
-                .execute(&mut *tx)
-                .await?;
-                sqlx::query(&format!(
-                    "DELETE FROM {schema}.{target} WHERE target_person_id = ANY($1)"
-                ))
-                .bind(people)
-                .execute(&mut *tx)
-                .await?;
-            }
-            sqlx::query(&format!(
-                "UPDATE {schema}.opportunity SET point_of_contact_id = NULL WHERE point_of_contact_id = ANY($1)"
-            ))
-            .bind(people)
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query(&format!("DELETE FROM {schema}.person WHERE id = ANY($1)"))
-                .bind(people)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("DELETE FROM core.processing_restrictions WHERE workspace_id = $1 AND person_id = ANY($2)")
-                .bind(workspace_id)
-                .bind(people)
-                .execute(&mut *tx)
-                .await?;
+            purge_people(&mut tx, &schema, workspace_id, people).await?;
         }
 
         // Copies: webhook delivery bodies, cached idempotent responses that
@@ -421,6 +383,59 @@ impl Db {
         .await?;
         Ok(())
     }
+}
+
+/// Hard-delete people from a workspace with the notes and tasks only about
+/// them, and unlink them from the rest. Used by erasure and by retention
+/// (people soft-deleted before the retention cutoff).
+pub(crate) async fn purge_people(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    schema: &str,
+    workspace_id: Uuid,
+    people: &[Uuid],
+) -> anyhow::Result<()> {
+    // Notes and tasks about only these people go with them; links
+    // from notes and tasks about others are removed.
+    for (item, target, key) in [
+        ("note", "note_target", "note_id"),
+        ("task", "task_target", "task_id"),
+    ] {
+        sqlx::query(&format!(
+            "DELETE FROM {schema}.{item} WHERE id IN (
+                    SELECT {key} FROM {schema}.{target} WHERE target_person_id = ANY($1)
+                 ) AND NOT EXISTS (
+                    SELECT 1 FROM {schema}.{target} o WHERE o.{key} = {schema}.{item}.id
+                      AND (o.target_person_id IS NULL OR o.target_person_id <> ALL($1))
+                 )"
+        ))
+        .bind(people)
+        .execute(&mut **tx)
+        .await?;
+        sqlx::query(&format!(
+            "DELETE FROM {schema}.{target} WHERE target_person_id = ANY($1)"
+        ))
+        .bind(people)
+        .execute(&mut **tx)
+        .await?;
+    }
+    sqlx::query(&format!(
+            "UPDATE {schema}.opportunity SET point_of_contact_id = NULL WHERE point_of_contact_id = ANY($1)"
+        ))
+        .bind(people)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query(&format!("DELETE FROM {schema}.person WHERE id = ANY($1)"))
+        .bind(people)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query(
+        "DELETE FROM core.processing_restrictions WHERE workspace_id = $1 AND person_id = ANY($2)",
+    )
+    .bind(workspace_id)
+    .bind(people)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 #[cfg(test)]

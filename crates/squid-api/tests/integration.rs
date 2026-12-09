@@ -8588,3 +8588,144 @@ async fn audience_exports_leave_out_restricted_people_and_erasure_drops_snapshot
     .await;
     assert_eq!(after.status, StatusCode::NOT_FOUND, "body: {}", after.body);
 }
+
+#[tokio::test]
+async fn retention_plan_purges_old_soft_deleted_people_and_snapshots() {
+    use squid_db::retention::Plan;
+
+    let app = test_app().await;
+    let (token, workspace) = signup(&app, &unique_email("retention")).await;
+    let workspace: uuid::Uuid = workspace.parse().unwrap();
+    let mut ids = Vec::new();
+    for (i, email) in [
+        unique_email("ret-old"),
+        unique_email("ret-recent"),
+        unique_email("ret-live"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let created = send(
+            &app,
+            authorized(
+                "POST",
+                "/rest/people",
+                &token,
+                Some(person_body(&format!("R{i}"), "Ret", email)),
+            ),
+        )
+        .await;
+        assert_eq!(
+            created.status,
+            StatusCode::CREATED,
+            "body: {}",
+            created.body
+        );
+        let id = created.body["data"]["createPerson"]["id"]
+            .as_str()
+            .or_else(|| created.body["data"]["id"].as_str())
+            .expect("person id")
+            .to_string();
+        ids.push(id.parse::<uuid::Uuid>().unwrap());
+    }
+    let audience = send(
+        &app,
+        authorized(
+            "POST",
+            "/api/v1/audiences",
+            &token,
+            Some(json!({"name": "Ret", "filter": {"JobTitle": {"Eq": "Engineer"}}})),
+        ),
+    )
+    .await;
+    let audience_id = audience.body["id"].as_str().unwrap().to_string();
+    let export = send(
+        &app,
+        authorized(
+            "POST",
+            &format!("/api/v1/audiences/{audience_id}/exports"),
+            &token,
+            Some(json!({"format": "json"})),
+        ),
+    )
+    .await;
+    assert_eq!(export.status, StatusCode::CREATED, "body: {}", export.body);
+    let export_id: uuid::Uuid = export.body["id"].as_str().unwrap().parse().unwrap();
+
+    // Backdate: one person deleted in 2020, one deleted now, one live; the
+    // snapshot taken in 2020. Other tests only make rows dated now.
+    let db = Db::connect(&database_url(), 2).await.unwrap();
+    let schema = Db::workspace_schema_name(workspace);
+    sqlx::query(&format!(
+        "UPDATE {schema}.person SET deleted_at = CASE WHEN id = $1 THEN '2020-01-01T00:00:00Z'::timestamptz ELSE now() END
+          WHERE id = ANY($2)"
+    ))
+    .bind(ids[0])
+    .bind(&ids[..2])
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE core.audience_exports SET created_at = '2020-01-01T00:00:00Z' WHERE id = $1",
+    )
+    .bind(export_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let plan: Plan = serde_json::from_value(json!({
+        "schema": "retention-plan.v1",
+        "repository": "Squid-CRM",
+        "items": [
+            {"target": "deleted_people", "action": "DELETE", "rule_id": "people-1y", "cutoff": "2021-01-01T00:00:00Z"},
+            {"target": "audience_exports", "action": "DELETE", "rule_id": "exports-30d", "cutoff": "2021-01-01T00:00:00Z"},
+            {"target": "webhook_deliveries", "action": "REVIEW", "reason": "no_matching_rule"}
+        ]
+    }))
+    .unwrap();
+    let left = |db: &Db| {
+        let pool = db.pool.clone();
+        let schema = schema.clone();
+        let ids = ids.clone();
+        async move {
+            let people: Vec<uuid::Uuid> = sqlx::query_scalar(&format!(
+                "SELECT id FROM {schema}.person WHERE id = ANY($1) ORDER BY id"
+            ))
+            .bind(&ids)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            let snapshot: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM core.audience_exports WHERE id = $1)",
+            )
+            .bind(export_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            (people.len(), snapshot)
+        }
+    };
+
+    let dry = db.apply_retention_plan(&plan, true).await.unwrap();
+    assert!(dry[0].rows >= 1 && dry[1].rows >= 1, "{dry:?}");
+    assert_eq!(left(&db).await, (3, true), "dry run changed data");
+
+    let done = db.apply_retention_plan(&plan, false).await.unwrap();
+    assert_eq!(done[2].rows, 0);
+    assert_eq!(left(&db).await, (2, false));
+    let still: Vec<uuid::Uuid> = sqlx::query_scalar(&format!(
+        "SELECT id FROM {schema}.person WHERE id = ANY($1)"
+    ))
+    .bind(&ids)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert!(!still.contains(&ids[0]) && still.contains(&ids[1]) && still.contains(&ids[2]));
+    let logged: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM core.retention_runs WHERE rule_id IN ('people-1y', 'exports-30d')",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(logged >= 2);
+}

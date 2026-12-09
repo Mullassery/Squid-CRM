@@ -242,6 +242,28 @@ Some data is outside the endpoint's reach:
 
 Each task is recorded in `core.dsr_task_log` with ids, type, outcome and count only.
 
+## Retention
+
+How long Squid keeps data is the deployment's decision; Squid applies it.
+[`privacy/retention-targets.yaml`](privacy/retention-targets.yaml) lists what
+Squid can clean up. [PyPrivacyCore](https://github.com/Mullassery/PyPrivacyCore)
+turns the deployment's retention policy into a plan with a cutoff for each target:
+
+```bash
+pyprivacycore retention-plan privacy/retention-targets.yaml --retention retention.yaml \
+  | squid-server retention            # add --dry-run to count without changing anything
+```
+
+| Target | Deleted at or before the cutoff |
+|---|---|
+| `audience_exports` | Export snapshots, by `created_at` |
+| `webhook_deliveries` | Delivery log rows with their request bodies, by `created_at`. Pending deliveries are kept |
+| `deleted_people` | People soft-deleted before the cutoff, by `deleted_at`. Hard-deleted with the notes and tasks only about them, as erasure does, but no hashes are kept |
+
+- **Gaps.** A `REVIEW` item (no matching rule) changes nothing.
+- **Evidence.** Each applied item is logged in `core.retention_runs` with target, action, rule, cutoff and row count.
+- **Live records.** Records that are not soft-deleted are not touched. Run the command from cron; Squid does not schedule it.
+
 ## Security
 
 | Control | Implementation |

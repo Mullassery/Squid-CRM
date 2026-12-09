@@ -35,6 +35,7 @@ use squid_core::{
 use uuid::Uuid;
 
 pub mod dsr;
+pub mod retention;
 pub use dsr::{DsrSubject, ErasedSubject};
 
 const PERMISSION_FLAG_KEYS: &[&str] = &[
@@ -105,6 +106,7 @@ const CORE_WEBHOOK_DELIVERY_REPLAY_SQL: &str =
 const CORE_JOBS_SQL: &str = include_str!("../migrations/core/0014_jobs.sql");
 const CORE_AUDIENCES_SQL: &str = include_str!("../migrations/core/0015_audiences.sql");
 const CORE_DSR_SQL: &str = include_str!("../migrations/core/0016_dsr.sql");
+const CORE_RETENTION_SQL: &str = include_str!("../migrations/core/0017_retention.sql");
 
 #[derive(Debug, Clone)]
 pub struct WebhookDeliveryRecord {
@@ -513,6 +515,7 @@ impl Db {
             CORE_JOBS_SQL,
             CORE_AUDIENCES_SQL,
             CORE_DSR_SQL,
+            CORE_RETENTION_SQL,
         ] {
             result = sqlx::raw_sql(ddl).execute(&mut *conn).await.map(|_| ());
             if result.is_err() {
