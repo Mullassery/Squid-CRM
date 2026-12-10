@@ -1,7 +1,7 @@
 # Security Vulnerability Audit - Squid
 
 **Audit Date:** 2026-10-27
-**Repository:** /Users/georgimullassery/Desktop/Projects/Squid
+**Repository:** https://github.com/Mullassery/Squid-CRM
 **Total Findings:** 1
 
 ## Summary

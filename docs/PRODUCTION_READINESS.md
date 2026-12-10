@@ -1,6 +1,6 @@
 # Production Readiness Assessment: Squid
 
-**Repository:** /Users/georgimullassery/Desktop/Projects/Squid
+**Repository:** https://github.com/Mullassery/Squid-CRM
 **Assessment Date:** 2026-10-27T06:21:24Z
 **Assessment Type:** Read-only audit (no source code modifications)
 
