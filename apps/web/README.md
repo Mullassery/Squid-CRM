@@ -1,6 +1,6 @@
-# Squid CRM Web
+# Squid-CRM Web
 
-Next.js + TypeScript client for Squid CRM.
+Next.js + TypeScript client for Squid-CRM.
 
 ## Development
 

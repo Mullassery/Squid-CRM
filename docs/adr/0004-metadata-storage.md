@@ -9,7 +9,7 @@ The web client boots by querying `/metadata` for every object and field
 (`ObjectMetadataItems`, `objects(paging: { first: 1000 })`). Without that query
 the UI cannot render records even though the person data API is complete.
 
-Squid keeps metadata in the shared `core` schema (`core."objectMetadata"`,
+Squid-CRM keeps metadata in the shared `core` schema (`core."objectMetadata"`,
 `core."fieldMetadata"`) with a `workspaceId` column, while record data lives in
 `workspace_<id>` schemas. Standard objects/fields are seeded per workspace.
 

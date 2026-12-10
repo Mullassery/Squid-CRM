@@ -1,11 +1,11 @@
 [workspace]
 resolver = "2"
 members = [
-  "crates/squid-core",
-  "crates/squid-db",
-  "crates/squid-auth",
-  "crates/squid-api",
-  "crates/squid-server",
+  "crates/squid-crm-core",
+  "crates/squid-crm-db",
+  "crates/squid-crm-auth",
+  "crates/squid-crm-api",
+  "crates/squid-crm-server",
 ]
 
 [workspace.package]

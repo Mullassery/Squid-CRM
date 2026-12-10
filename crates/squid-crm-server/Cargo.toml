@@ -1,0 +1,27 @@
+[package]
+name = "squid-crm-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "squid-crm-server"
+path = "src/main.rs"
+
+[dependencies]
+squid-crm-core = { path = "../squid-crm-core" }
+squid-crm-db = { path = "../squid-crm-db" }
+squid-crm-api = { path = "../squid-crm-api" }
+axum.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+sqlx.workspace = true
+uuid.workspace = true
+base64.workspace = true
+aes-gcm = "0.10"
+url = "2"
+serde_yaml = "0.9"

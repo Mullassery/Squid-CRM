@@ -78,7 +78,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         <Link className="brand" href="/dashboard">
           <span className="brand-mark">S</span>
           <div>
-            <div className="brand-name">Squid CRM</div>
+            <div className="brand-name">Squid-CRM</div>
             <div className="brand-workspace">{session.workspace.displayName}</div>
           </div>
         </Link>

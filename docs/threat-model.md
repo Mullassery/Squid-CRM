@@ -7,13 +7,13 @@ affected assets, controls, and residual risk.
 
 In scope:
 
-- `squid-server` (Axum + Tokio) exposing `/graphql`, `/rest`, `/metadata`,
+- `squid-crm-server` (Axum + Tokio) exposing `/graphql`, `/rest`, `/metadata`,
   `/auth`, `/healthz`, `/files`, `/webhooks` (inbound).
-- `squid-core` — config, domain models, error contract.
-- `squid-db` — pool, migrations, per-workspace schemas, repositories.
-- `squid-auth` — passwords, JWTs, refresh tokens, sessions, API keys,
+- `squid-crm-core` — config, domain models, error contract.
+- `squid-crm-db` — pool, migrations, per-workspace schemas, repositories.
+- `squid-crm-auth` — passwords, JWTs, refresh tokens, sessions, API keys,
   `AuthContext`.
-- `squid-api` — Axum router, REST, GraphQL, CORS and auth middleware.
+- `squid-crm-api` — Axum router, REST, GraphQL, CORS and auth middleware.
 - PostgreSQL 16 (`core` schema + per-workspace schemas).
 - Background workers: maintenance, webhook retry, job queue (`core.jobs`).
 - Python client (`squid_crm`, `python/`) — idempotency, correlation, retry headers.
@@ -29,7 +29,7 @@ Out of scope (excluded by licence or deferred):
 - S3-compatible storage against a live provider (local PostgreSQL fallback only;
   `http.request` SSRF allowlisting is partial).
 
-Trust boundary: the Rust API server is the trust boundary. Clients (the Squid web
+Trust boundary: the Rust API server is the trust boundary. Clients (the Squid-CRM web
 client, Python client, webhook consumers, job enqueuers) are untrusted
 callers authenticated via session cookie, API key, or (for webhook delivery)
 HMAC signature.

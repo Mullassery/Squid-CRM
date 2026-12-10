@@ -48,7 +48,7 @@ cd Squid-CRM
 docker compose up -d db
 DATABASE_URL=postgres://postgres:postgres@localhost:5432/squid \
 APP_SECRET=$(openssl rand -hex 32) \
-cargo run -p squid-server
+cargo run -p squid-crm-server
 ```
 
 In another terminal, start the web client:
@@ -145,11 +145,11 @@ and keeps the HttpOnly `squid-session` cookie same-origin. See
 ```mermaid
 flowchart LR
     FE["apps/web · Next.js + TypeScript"] -->|"/api/* proxy · cookie / API key"| API
-    subgraph Rust["squid-server · Axum + Tokio"]
+    subgraph Rust["squid-crm-server · Axum + Tokio"]
         API["/graphql · /rest · /auth<br/>/metadata · /healthz"]
-        AUTH["squid-auth"]
-        CORE["squid-core"]
-        DB["squid-db"]
+        AUTH["squid-crm-auth"]
+        CORE["squid-crm-core"]
+        DB["squid-crm-db"]
         API --> AUTH
         API --> CORE
         API --> DB
@@ -168,11 +168,11 @@ flowchart LR
 
 | Path | Responsibility |
 | --- | --- |
-| `crates/squid-core` | Configuration, domain models, error contract |
-| `crates/squid-db` | Pool, migrations, tenant schemas, repositories |
-| `crates/squid-auth` | Passwords, JWTs, refresh tokens, sessions, API keys, `AuthContext` |
-| `crates/squid-api` | Axum router, REST, GraphQL, CORS and auth middleware |
-| `crates/squid-server` | The runnable binary |
+| `crates/squid-crm-core` | Configuration, domain models, error contract |
+| `crates/squid-crm-db` | Pool, migrations, tenant schemas, repositories |
+| `crates/squid-crm-auth` | Passwords, JWTs, refresh tokens, sessions, API keys, `AuthContext` |
+| `crates/squid-crm-api` | Axum router, REST, GraphQL, CORS and auth middleware |
+| `crates/squid-crm-server` | The runnable binary |
 | `apps/web` | Next.js web client, same-origin API proxy and typed API clients |
 | `python/` | Optional Python client |
 | `docs/` | API, architecture, ADRs and operations notes |
@@ -220,13 +220,13 @@ contains the erased person; there is no automatic expiry for the rest yet.
 
 ## Data-subject requests
 
-Squid carries out its part of GDPR data-subject requests sent by [PyDSR](https://github.com/Mullassery/PyDSR). PyDSR posts a signed `dsr-task.v1` to `POST /api/dsr/tasks?workspace_id=<uuid>`:
+Squid-CRM carries out its part of GDPR data-subject requests sent by [PyDSR](https://github.com/Mullassery/PyDSR). PyDSR posts a signed `dsr-task.v1` to `POST /api/dsr/tasks?workspace_id=<uuid>`:
 
 - **Signature:** the `X-DSR-Signature` header carries an HMAC under `SQUID_DSR_SECRET`. Signatures older than 5 minutes are rejected.
 - **Authentication:** the route needs no API key, because it authenticates by signature. If `SQUID_DSR_SECRET` is unset, it answers 503.
 - **Finding the subject:** people are matched by email (primary or additional, case-insensitive), phone number, or a `squid_person_id` identifier. Soft-deleted people are included, because a soft delete still holds their data.
 
-| Request | What Squid does |
+| Request | What Squid-CRM does |
 |---|---|
 | `access`, `portability` | Returns the subject's data as JSON: the person, notes and tasks about them, opportunities where they are the point of contact, and restrictions. |
 | `rectification` | Sets `name_first`, `name_last`, `primary_email`, `job_title` or `avatar_url`. Any other key fails without changing anything. |
@@ -244,14 +244,14 @@ Each task is recorded in `core.dsr_task_log` with ids, type, outcome and count o
 
 ## Retention
 
-How long Squid keeps data is the deployment's decision; Squid applies it.
+How long Squid-CRM keeps data is the deployment's decision; Squid-CRM applies it.
 [`privacy/retention-targets.yaml`](privacy/retention-targets.yaml) lists what
-Squid can clean up. [PyPrivacyCore](https://github.com/Mullassery/PyPrivacyCore)
+Squid-CRM can clean up. [PyPrivacyCore](https://github.com/Mullassery/PyPrivacyCore)
 turns the deployment's retention policy into a plan with a cutoff for each target:
 
 ```bash
 pyprivacycore retention-plan privacy/retention-targets.yaml --retention retention.yaml \
-  | squid-server retention            # add --dry-run to count without changing anything
+  | squid-crm-server retention            # add --dry-run to count without changing anything
 ```
 
 | Target | Deleted at or before the cutoff |
@@ -262,21 +262,21 @@ pyprivacycore retention-plan privacy/retention-targets.yaml --retention retentio
 
 - **Gaps.** A `REVIEW` item (no matching rule) changes nothing.
 - **Evidence.** Each applied item is logged in `core.retention_runs` with target, action, rule, cutoff and row count.
-- **Live records.** Records that are not soft-deleted are not touched. Run the command from cron or from `squid-server schedule` (below).
+- **Live records.** Records that are not soft-deleted are not touched. Run the command from cron or from `squid-crm-server schedule` (below).
 
 ## Operations: backups, config, checks and the scheduler
 
-`squid-server` runs these and exits; reports go to stdout with counts and
+`squid-crm-server` runs these and exits; reports go to stdout with counts and
 outcome codes only, and each run is logged in `core.ops_runs`.
 
 | Command | What it does |
 |---|---|
-| `squid-server backup --dir D [--keep-days N] [--unencrypted]` | `pg_dump` of every workspace (custom format), encrypted with AES-256-GCM using `SQUID_BACKUP_KEY` (32 bytes, base64), mode `0600`. Deletes backups older than `--keep-days`; the newest always stays. The password reaches `pg_dump` through the environment |
-| `squid-server restore FILE --yes` | `pg_restore --clean` in one transaction, migrations, then re-applies every erasure tombstone the replaced database held: people in the backup who match one are erased again |
-| `squid-server config-export [--workspace ID] [--out F]` | Roles and permission flags, views (fields, filters, sorts, groups), webhooks and audiences as YAML (`squid-config.v1`), plus workspaces and object, field and index metadata for reference. Webhook secrets and other secret fields are `<redacted>`. No records |
-| `squid-server config-import F [--dry-run]` | Upserts roles, views, webhooks and audiences by `id` in one transaction. Workspaces and metadata are skipped: their schemas and columns are created only by the API. A `<redacted>` value keeps the stored one; `secret_env: NAME` reads it from the environment |
-| `squid-server privacy-check [--backup-dir D] [--plan P]` | GDPR data checks below; exits `1` if any fails |
-| `squid-server schedule F [--once \| --run NAME]` | Runs jobs from a `squid-schedule.v1` file: forever, once for what is due (for cron), or one job now. `docker compose` runs it as the `scheduler` service |
+| `squid-crm-server backup --dir D [--keep-days N] [--unencrypted]` | `pg_dump` of every workspace (custom format), encrypted with AES-256-GCM using `SQUID_BACKUP_KEY` (32 bytes, base64), mode `0600`. Deletes backups older than `--keep-days`; the newest always stays. The password reaches `pg_dump` through the environment |
+| `squid-crm-server restore FILE --yes` | `pg_restore --clean` in one transaction, migrations, then re-applies every erasure tombstone the replaced database held: people in the backup who match one are erased again |
+| `squid-crm-server config-export [--workspace ID] [--out F]` | Roles and permission flags, views (fields, filters, sorts, groups), webhooks and audiences as YAML (`squid-config.v1`), plus workspaces and object, field and index metadata for reference. Webhook secrets and other secret fields are `<redacted>`. No records |
+| `squid-crm-server config-import F [--dry-run]` | Upserts roles, views, webhooks and audiences by `id` in one transaction. Workspaces and metadata are skipped: their schemas and columns are created only by the API. A `<redacted>` value keeps the stored one; `secret_env: NAME` reads it from the environment |
+| `squid-crm-server privacy-check [--backup-dir D] [--plan P]` | GDPR data checks below; exits `1` if any fails |
+| `squid-crm-server schedule F [--once \| --run NAME]` | Runs jobs from a `squid-schedule.v1` file: forever, once for what is due (for cron), or one job now. `docker compose` runs it as the `scheduler` service |
 
 **Many workspaces.** `pg_dump` takes a lock on every table in one
 transaction, and each workspace has its own schema. With thousands of

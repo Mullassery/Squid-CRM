@@ -1,4 +1,4 @@
-# squid-server schedule deploy/squid-schedule.example.yaml
+# squid-crm-server schedule deploy/squid-schedule.example.yaml
 # Times are UTC. Each run is logged in core.ops_runs (counts and outcomes only).
 schema: squid-schedule.v1
 jobs:

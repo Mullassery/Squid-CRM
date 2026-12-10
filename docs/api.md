@@ -1,7 +1,7 @@
 # API Reference
 
 Squid-CRM exposes a REST data API, a GraphQL data API, and a GraphQL metadata
-API. All endpoints are served by `squid-server` (Axum).
+API. All endpoints are served by `squid-crm-server` (Axum).
 
 ## Base URLs
 

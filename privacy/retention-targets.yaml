@@ -1,9 +1,9 @@
-# What Squid can clean up under the deployment's retention policy
+# What Squid-CRM can clean up under the deployment's retention policy
 # (PyPrivacyCore retention-targets.v1). The deployment's retention file sets
 # the periods;
 #   pyprivacycore retention-plan privacy/retention-targets.yaml --retention <file> \
-#     | squid-server retention
-# applies them (crates/squid-db/src/retention.rs, which checks this list).
+#     | squid-crm-server retention
+# applies them (crates/squid-crm-db/src/retention.rs, which checks this list).
 schema: retention-targets.v1
 repository: Squid-CRM
 activity: squid_crm_records

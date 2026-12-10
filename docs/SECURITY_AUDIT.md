@@ -1,4 +1,4 @@
-# Security Vulnerability Audit - Squid
+# Security Vulnerability Audit - Squid-CRM
 
 **Audit Date:** 2026-10-27
 **Repository:** https://github.com/Mullassery/Squid-CRM

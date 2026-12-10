@@ -41,7 +41,7 @@ Run the server:
 ```bash
 DATABASE_URL=postgres://$USER@127.0.0.1:5432/squid \
 APP_SECRET=$(openssl rand -hex 32) \
-cargo run -p squid-server
+cargo run -p squid-crm-server
 ```
 
 Run the web client:

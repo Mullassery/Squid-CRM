@@ -27,11 +27,11 @@ Crate layout:
 
 | Crate | Responsibility |
 | --- | --- |
-| `squid-core` | config, domain models, error contract |
-| `squid-db` | pool, migrations, tenant schemas, repositories |
-| `squid-auth` | password hashing, JWT/opaque sessions, `AuthContext` |
-| `squid-api` | Axum router, REST handlers, GraphQL schema |
-| `squid-server` | binary wiring + graceful shutdown |
+| `squid-crm-core` | config, domain models, error contract |
+| `squid-crm-db` | pool, migrations, tenant schemas, repositories |
+| `squid-crm-auth` | password hashing, JWT/opaque sessions, `AuthContext` |
+| `squid-crm-api` | Axum router, REST handlers, GraphQL schema |
+| `squid-crm-server` | binary wiring + graceful shutdown |
 
 ## Consequences
 

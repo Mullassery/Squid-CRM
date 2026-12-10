@@ -15,7 +15,7 @@
 ## Frontend
 - [x] Next.js + TypeScript app under `apps/web` with shared API client, auth,
       object CRUD, search, and settings surfaces.
-- [x] Web app proxies `/api` to the Rust server and uses the Squid session cookie.
+- [x] Web app proxies `/api` to the Rust server and uses the Squid-CRM session cookie.
 - [x] Production build wired into CI.
 
 ## Phase 4 follow-ups (contract alignment — from captured fixtures)

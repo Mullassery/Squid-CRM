@@ -30,9 +30,9 @@ Statuses: **VERIFIED** (executable evidence in this repository), **PARTIAL**
 | Counterpart | Direction | Interface used here | Status | Evidence / gap |
 | --- | --- | --- | --- | --- |
 | PyReverseETL | inbound activation writes | REST `/rest/...`, GraphQL, custom-object REST | CODE-SIDE RESOLVED, LIVE PENDING | REST/GraphQL CRUD, API keys and `Idempotency-Key` replay are tested. PyReverseETL now sends native person/company payloads with stable idempotency keys; live-account verification remains. |
-| ClusterAudienceKit | inbound audience/custom-object sync | Custom-object REST `/rest/{object}` | PARTIAL | Custom-object tables, relation fields, generic CRUD and batch upsert are tested. ClusterAudienceKit now defines `audienceSegments` / `audienceSegmentMemberships` schemas and a write plan; Squid metadata acceptance/live test remain. |
-| PyTagShield | inbound validated events/records | REST/GraphQL, custom objects | CODE-SIDE RESOLVED, LIVE PENDING | Runnable PyTagShield server and event-only `pytagshield.consent.v1` contract are implemented. Squid remains a record store, not a consent authority; live verification remains. |
-| PyTagManager | inbound findings storage | Custom-object REST | PARTIAL | Versioned `tagManagerFinding` schema and write plan are defined on the PyTagManager side. Squid acceptance and live write test remain. |
+| ClusterAudienceKit | inbound audience/custom-object sync | Custom-object REST `/rest/{object}` | PARTIAL | Custom-object tables, relation fields, generic CRUD and batch upsert are tested. ClusterAudienceKit now defines `audienceSegments` / `audienceSegmentMemberships` schemas and a write plan; Squid-CRM metadata acceptance/live test remain. |
+| PyTagShield | inbound validated events/records | REST/GraphQL, custom objects | CODE-SIDE RESOLVED, LIVE PENDING | Runnable PyTagShield server and event-only `pytagshield.consent.v1` contract are implemented. Squid-CRM remains a record store, not a consent authority; live verification remains. |
+| PyTagManager | inbound findings storage | Custom-object REST | PARTIAL | Versioned `tagManagerFinding` schema and write plan are defined on the PyTagManager side. Squid-CRM acceptance and live write test remain. |
 | PyCustomerHub | outbound record events | Webhooks + Python adapter | CODE-SIDE RESOLVED, LIVE PENDING | Envelope v1, HMAC signatures, retries and replay are tested. PyCustomerHub now has signed `/v1/squid` ingestion, schema registration and edge auth; live cross-service verification remains. |
 | QuillSift | none | none | NOT APPLICABLE | No direct data contract; scraping output would arrive through another ecosystem service. |
 | MudFish | none | none | NOT APPLICABLE | No direct data contract; crawling output would arrive through another ecosystem service. |
@@ -60,7 +60,7 @@ Statuses: **VERIFIED** (executable evidence in this repository), **PARTIAL**
 - Added replay-safe REST POSTs via `Idempotency-Key` with request-body hashing,
   conflict detection and stored responses; added `X-Correlation-Id` propagation.
 - Python client retries use the same idempotency key and correlation ID.
-- Added a dependency-free Python adapter mapping Squid envelope v1 to the
+- Added a dependency-free Python adapter mapping Squid-CRM envelope v1 to the
   documented PyCustomerHub top-level field names, with explicit validation.
 - Added a reverse-ETL person payload adapter with an explicit field allowlist
   and a runnable activation example.
@@ -148,8 +148,8 @@ SQUID_WEBHOOK_SECRET='the-webhook-secret' \
 - Webhook secrets are no longer transmitted in headers; consumers verify HMAC.
 - Role capabilities and `VIEWS`/file flags are enforced; billing/SSO data is
   licence-excluded.
-- Squid stores CRM PII by design. It does not decide consent; PyTagShield or
-  another consent authority must gate what is sent to Squid or emitted onward.
+- Squid-CRM stores CRM PII by design. It does not decide consent; PyTagShield or
+  another consent authority must gate what is sent to Squid-CRM or emitted onward.
 - Webhook payloads can contain CRM PII. Consumers must apply their own
   destination-specific minimization and retention policy.
 - Known gap: no field-level PII masking in webhook payloads and no consent
@@ -170,7 +170,7 @@ SQUID_WEBHOOK_SECRET='the-webhook-secret' \
   open.
 - **Event schema governance**: envelope v1 exists, but no shared schema registry
   or compatibility tests with PyCustomerHub.
-- **Consent/PII**: Squid does not emit consent decisions or field-level
+- **Consent/PII**: Squid-CRM does not emit consent decisions or field-level
   minimization metadata.
 - **Custom-object GraphQL**: generic JSON CRUD exists over GraphQL and REST;
   metadata-generated typed GraphQL schemas are not implemented.

@@ -1,6 +1,6 @@
 # squid-crm
 
-Python client for the Squid CRM REST and GraphQL APIs.
+Python client for the Squid-CRM REST and GraphQL APIs.
 
 ```bash
 pip install squid-crm

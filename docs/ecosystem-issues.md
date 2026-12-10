@@ -13,13 +13,13 @@ Status labels: **OPEN**, **FIXED IN WORKING TREE**, **BLOCKED**, **UNVERIFIED**,
 | Repository | Role | Status | Issues found |
 | --- | --- | --- | --- |
 | Squid-CRM | CRM system of record, REST/GraphQL API, webhooks | OPEN / FIXED IN WORKING TREE | See section 2. |
-| PyReverseETL | Warehouse-to-CRM/marketing activation | CODE-SIDE RESOLVED, LIVE PENDING | Native Squid adapter now posts native person/company payloads with a stable `Idempotency-Key` and `X-Correlation-Id`, reusing the key on retries. Mock-tested; no live Squid account was used. Standard-object creates are create-only. Encryption compliance action remains unresolved. |
+| PyReverseETL | Warehouse-to-CRM/marketing activation | CODE-SIDE RESOLVED, LIVE PENDING | Native Squid-CRM adapter now posts native person/company payloads with a stable `Idempotency-Key` and `X-Correlation-Id`, reusing the key on retries. Mock-tested; no live Squid-CRM account was used. Standard-object creates are create-only. Encryption compliance action remains unresolved. |
 | PyCustomerHub | Event ingestion, CDP, profile/audience pipeline | CODE-SIDE RESOLVED, LIVE PENDING | Signed `POST /v1/squid` adapter maps envelope v1 to OCDS, registers `squid.*` schemas, maps workspace→tenant, and verifies HMAC. Edge write-key auth is implemented. No live PyCustomerHub stack was used. |
-| PyTagShield | Consent-aware event validation, pseudonymization, routing | CODE-SIDE RESOLVED, LIVE PENDING | Runnable Axum server and event-only consent contract (`pytagshield.consent.v1`) are implemented. Squid is not a consent authority and records do not carry consent columns. No live Squid test yet. |
-| PyTagManager | GTM/tag diagnosis and structured findings | PARTIAL | Versioned `tagManagerFinding` schema and write plan are defined. Squid metadata acceptance and live write test remain. |
-| ClusterAudienceKit | Segmentation, scoring, streaming audiences | PARTIAL | Versioned `audienceSegments` / `audienceSegmentMemberships` schemas and a batched lookup/upsert plan are defined. No HTTP client; Squid acceptance and live write test remain. |
-| QuillSift | Rust fetching, parsing, schema-validated extraction | NOT APPLICABLE | No direct CRM contract. Scraped output would have to pass through another ecosystem service before reaching Squid. |
-| MudFish | Rust crawling and browser-rendered web intelligence | NOT APPLICABLE | No direct CRM contract. Crawled output would have to pass through another ecosystem service before reaching Squid. |
+| PyTagShield | Consent-aware event validation, pseudonymization, routing | CODE-SIDE RESOLVED, LIVE PENDING | Runnable Axum server and event-only consent contract (`pytagshield.consent.v1`) are implemented. Squid-CRM is not a consent authority and records do not carry consent columns. No live Squid-CRM test yet. |
+| PyTagManager | GTM/tag diagnosis and structured findings | PARTIAL | Versioned `tagManagerFinding` schema and write plan are defined. Squid-CRM metadata acceptance and live write test remain. |
+| ClusterAudienceKit | Segmentation, scoring, streaming audiences | PARTIAL | Versioned `audienceSegments` / `audienceSegmentMemberships` schemas and a batched lookup/upsert plan are defined. No HTTP client; Squid-CRM acceptance and live write test remain. |
+| QuillSift | Rust fetching, parsing, schema-validated extraction | NOT APPLICABLE | No direct CRM contract. Scraped output would have to pass through another ecosystem service before reaching Squid-CRM. |
+| MudFish | Rust crawling and browser-rendered web intelligence | NOT APPLICABLE | No direct CRM contract. Crawled output would have to pass through another ecosystem service before reaching Squid-CRM. |
 
 ## 2. Squid-CRM issues
 
@@ -29,8 +29,8 @@ Status labels: **OPEN**, **FIXED IN WORKING TREE**, **BLOCKED**, **UNVERIFIED**,
 | REST writes are not idempotent; retrying a create can duplicate records. | FIXED IN WORKING TREE | No `Idempotency-Key` handling or deduplication table at audit time. |
 | Webhook delivery is fire-and-forget with a single attempt. | FIXED IN WORKING TREE | `emit_webhooks` now retries with bounded backoff and records attempts in `core.webhook_deliveries`. |
 | Webhook failures are not observable and there is no dead-letter queue. | PARTIAL | Attempts, last status/error, terminal state and replayable bodies are stored in `core.webhook_deliveries`; admin listing/manual replay and a background retry worker exist; ordering and retention policy remain open. |
-| No shared event-schema contract with PyCustomerHub. | CODE-SIDE RESOLVED | PyCustomerHub now accepts signed Squid envelope v1; live test pending. |
-| No PyReverseETL Squid adapter or mutually verified payload contract. | CODE-SIDE RESOLVED | PyReverseETL now sends native Squid payloads with `Idempotency-Key`; live test pending. |
+| No shared event-schema contract with PyCustomerHub. | CODE-SIDE RESOLVED | PyCustomerHub now accepts signed Squid-CRM envelope v1; live test pending. |
+| No PyReverseETL Squid-CRM adapter or mutually verified payload contract. | CODE-SIDE RESOLVED | PyReverseETL now sends native Squid-CRM payloads with `Idempotency-Key`; live test pending. |
 | No branch protection and vulnerability alerts disabled on GitHub. | OPEN | Repository settings, not code. |
 | Custom objects have REST CRUD but no generated GraphQL types. | OPEN | Documented limitation in `docs/api.md`. |
 | Files are stored in PostgreSQL; S3 storage is absent. | OPEN | Documented limitation. |
@@ -83,14 +83,14 @@ already be fixed on the default branch. Logs were captured under
 1. **PyCustomerHub:** code-side resolved. Signed envelope-v1 ingestion, OCDS
    mapping, `squid.*` schemas, workspace→tenant mapping and edge write-key auth
    are implemented; live verification pending.
-2. **PyReverseETL:** code-side resolved. Native Squid adapter sends stable
+2. **PyReverseETL:** code-side resolved. Native Squid-CRM adapter sends stable
    `Idempotency-Key` and native person/company payloads; live verification
    pending. Standard-object creates are create-only.
 3. **PyTagShield:** code-side resolved. Runnable server and event-only
-   `pytagshield.consent.v1` contract; Squid records do not carry consent
+   `pytagshield.consent.v1` contract; Squid-CRM records do not carry consent
    columns. Live verification pending.
 4. **ClusterAudienceKit/PyTagManager:** partial. Both counterpart schemas and
-   write plans are defined; Squid metadata acceptance and live write tests
+   write plans are defined; Squid-CRM metadata acceptance and live write tests
    remain.
 
 ## 6. Verification notes

@@ -42,7 +42,7 @@ db-down:
 	docker compose down
 
 run:
-	cargo run -p squid-server
+	cargo run -p squid-crm-server
 
 smoke:
 	./scripts/smoke.sh

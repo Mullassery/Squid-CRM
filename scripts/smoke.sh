@@ -10,13 +10,13 @@ PORT="${SMOKE_PORT:-3901}"
 BASE="http://127.0.0.1:${PORT}"
 LOG="$(mktemp "${TMPDIR:-/tmp}/squid-smoke.XXXXXX")"
 
-cargo build -q -p squid-server
+cargo build -q -p squid-crm-server
 
 DATABASE_URL="$DATABASE_URL" \
 APP_SECRET="smoke-test-secret-at-least-32-characters-long" \
 BIND_ADDR="127.0.0.1:${PORT}" \
 FRONTEND_URL="http://localhost:3001" \
-./target/debug/squid-server >"$LOG" 2>&1 &
+./target/debug/squid-crm-server >"$LOG" 2>&1 &
 SERVER_PID=$!
 trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
 

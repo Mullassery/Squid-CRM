@@ -1,5 +1,5 @@
 # rsa and libsqlite3-sys are locked only by SQLx's optional MySQL and SQLite
-# drivers. Squid enables PostgreSQL only, so neither is compiled or linked
+# drivers. Squid-CRM enables PostgreSQL only, so neither is compiled or linked
 # (`cargo tree -i libsqlite3-sys` is empty). There is no fixed rsa release;
 # libsqlite3-sys is fixed in 0.39, which needs the SQLx 0.9 migration.
 [advisories]

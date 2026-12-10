@@ -8,7 +8,7 @@ artifacts and database state
 
 ## Summary
 
-Squid has a strong baseline for an alpha CRM: Argon2id passwords, short-lived
+Squid-CRM has a strong baseline for an alpha CRM: Argon2id passwords, short-lived
 JWTs, opaque rotating refresh tokens, hashed sessions/API keys, exact-origin
 CORS, Origin checks for cookie requests, schema-per-tenant isolation, body-size
 limits, signed file URLs, and a durable HMAC-signed webhook pipeline with
@@ -34,12 +34,12 @@ attempts.
 
 **Evidence**
 
-- `crates/squid-api/src/rest.rs:3296-3347`: `http_job_url_allowed` parses the
+- `crates/squid-crm-api/src/rest.rs:3296-3347`: `http_job_url_allowed` parses the
   URL and checks the literal host. A non-IP hostname passes; private ranges are
   rejected only when the host itself parses as an IP.
-- `crates/squid-api/src/rest.rs:3398`: `reqwest::Client::new()` uses the default
+- `crates/squid-crm-api/src/rest.rs:3398`: `reqwest::Client::new()` uses the default
   redirect policy.
-- `crates/squid-api/src/rest.rs:3381-3389`: the URL check is the only gate.
+- `crates/squid-crm-api/src/rest.rs:3381-3389`: the URL check is the only gate.
 
 **Impact**
 
@@ -63,9 +63,9 @@ reuse one hardened client; add DNS-rebinding and redirect-chain tests.
 
 **Evidence**
 
-- `crates/squid-api/src/graphql.rs:3436-3460`: `validate_webhook_target` checks
+- `crates/squid-crm-api/src/graphql.rs:3436-3460`: `validate_webhook_target` checks
   length, scheme, host presence, and embedded credentials only.
-- `crates/squid-api/src/rest.rs:2922-2931`: the webhook client disables
+- `crates/squid-crm-api/src/rest.rs:2922-2931`: the webhook client disables
   redirects but posts to the configured target.
 - `docs/threat-model.md:93` acknowledges no SSRF guard for outbound
   integrations beyond `http.request`.
@@ -92,9 +92,9 @@ operator allowlist/opt-in; revalidate DNS at delivery.
 
 **Evidence**
 
-- `crates/squid-api/src/rate_limit.rs:20-55`: every `check` records an attempt;
+- `crates/squid-crm-api/src/rate_limit.rs:20-55`: every `check` records an attempt;
   no success-path clearing.
-- `crates/squid-api/src/auth.rs:52,95`: limiter is called before password
+- `crates/squid-crm-api/src/auth.rs:52,95`: limiter is called before password
   verification.
 - Keys are `signup:<email>` / `signin:<email>`; the limiter is in-process.
 - `MAX_TRACKED_KEYS=10_000`; when full, new keys receive 429 until expiry.
@@ -124,8 +124,8 @@ many-account attacks.
 
 **Evidence**
 
-- `crates/squid-core/src/config.rs:55-57`: `COOKIE_SECURE` defaults to false.
-- `crates/squid-api/src/lib.rs:687-700`: `Secure` is appended only when true.
+- `crates/squid-crm-core/src/config.rs:55-57`: `COOKIE_SECURE` defaults to false.
+- `crates/squid-crm-api/src/lib.rs:687-700`: `Secure` is appended only when true.
 - README quick start sets `APP_SECRET` but not `COOKIE_SECURE`.
 
 **Impact**
@@ -148,7 +148,7 @@ non-loopback binds; document `COOKIE_SECURE=true` in the HTTPS guide.
 
 **Evidence**
 
-- `crates/squid-api/src/lib.rs:557-572`: only rejects when `Origin` is present
+- `crates/squid-crm-api/src/lib.rs:557-572`: only rejects when `Origin` is present
   and mismatched.
 - `docs/threat-model.md:90`: no CSRF token; older browser/proxy review pending.
 

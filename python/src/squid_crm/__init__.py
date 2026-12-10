@@ -1,4 +1,4 @@
-"""Python client for the Squid CRM API."""
+"""Python client for the Squid-CRM API."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ _SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 
 
 class SquidError(RuntimeError):
-    """Raised when the Squid API returns an error response."""
+    """Raised when the Squid-CRM API returns an error response."""
 
     def __init__(self, message: str, status: Optional[int] = None, body: Any = None):
         super().__init__(message)
@@ -30,7 +30,7 @@ class SquidError(RuntimeError):
 
 
 class SquidClient:
-    """Small dependency-free client for the Squid REST/GraphQL API.
+    """Small dependency-free client for the Squid-CRM REST/GraphQL API.
 
     ``api_key`` is the bearer token returned by the API-key lifecycle
     mutations. User access tokens are rejected by the data API, matching the

@@ -5,7 +5,7 @@
 
 ## Context
 
-Squid isolates tenants with a **Postgres schema per workspace** plus a shared
+Squid-CRM isolates tenants with a **Postgres schema per workspace** plus a shared
 core schema for users, workspaces, members and metadata. Cross-tenant leakage is
 the highest-severity failure mode.
 
@@ -33,7 +33,7 @@ the highest-severity failure mode.
 
 ## Verification
 
-- Unit: `squid_db::tests::rejects_injected_schema_names`.
+- Unit: `squid_crm_db::tests::rejects_injected_schema_names`.
 - Integration: `tenant_isolation_blocks_cross_workspace_reads` (list, read,
   delete all blocked cross-tenant).
 

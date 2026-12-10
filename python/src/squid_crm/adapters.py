@@ -1,4 +1,4 @@
-"""Optional adapters between Squid webhook envelopes and ecosystem services.
+"""Optional adapters between Squid-CRM webhook envelopes and ecosystem services.
 
 These adapters are intentionally pure functions with no network calls. The
 PyCustomerHub mapping mirrors the canonical OCDS envelope implemented by
@@ -107,7 +107,7 @@ def to_pycustomerhub_event(
     correlation_id: Optional[str] = None,
     source: str = "squid-crm",
 ) -> Dict[str, Any]:
-    """Map Squid envelope v1 to PyCustomerHub's canonical OCDS envelope.
+    """Map Squid-CRM envelope v1 to PyCustomerHub's canonical OCDS envelope.
 
     The output matches ``PyCustomerHub``'s ``EventEnvelope`` (and therefore
     ``POST /events``), not the older flattened shape. ``identity`` may be a
@@ -176,7 +176,7 @@ def person_activation_payload(
     *,
     field_map: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
-    """Build a minimal Squid person payload from a warehouse/activation row.
+    """Build a minimal Squid-CRM person payload from a warehouse/activation row.
 
     Only the canonical fields below are forwarded; all other columns are
     intentionally ignored so accidental PII expansion does not occur. Callers

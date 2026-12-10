@@ -17,7 +17,7 @@ processing_activities:
       Changes are sent to PyCustomerHub as signed webhooks. Data-subject
       requests arrive from PyDSR (POST /api/dsr/tasks); erased emails and
       phones cannot be re-created, and restricted people are left out of
-      audience exports. squid-server retention applies the deployment's
+      audience exports. squid-crm-server retention applies the deployment's
       retention plan to export snapshots, webhook deliveries and soft-deleted
       people (privacy/retention-targets.yaml).
     data_categories: [direct_identifier, contact, communications]
@@ -35,4 +35,4 @@ processing_activities:
     profiling: {enabled: false}
     security:
       access_control: workspace roles and API keys
-      encryption_at_rest: "TODO(controller): PostgreSQL storage encryption is a deployment setting (backups written by squid-server backup are AES-256-GCM encrypted)"
+      encryption_at_rest: "TODO(controller): PostgreSQL storage encryption is a deployment setting (backups written by squid-crm-server backup are AES-256-GCM encrypted)"

@@ -10,7 +10,7 @@ services:
     ports:
       - "${PG_DATABASE_PORT:-5432}:5432"
     volumes:
-      - squid-db:/var/lib/postgresql/data
+      - squid-crm-db:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
@@ -53,12 +53,12 @@ services:
     restart: unless-stopped
 
   # Nightly encrypted backups, retention and privacy checks
-  # (squid-server schedule). Set SQUID_BACKUP_KEY: `openssl rand -base64 32`.
+  # (squid-crm-server schedule). Set SQUID_BACKUP_KEY: `openssl rand -base64 32`.
   scheduler:
     build:
       context: .
       dockerfile: Dockerfile
-    command: ["squid-server", "schedule", "/etc/squid/schedule.yaml"]
+    command: ["squid-crm-server", "schedule", "/etc/squid/schedule.yaml"]
     environment:
       DATABASE_URL: postgres://${PG_DATABASE_USER:-postgres}:${PG_DATABASE_PASSWORD:-postgres}@db:5432/${PG_DATABASE_NAME:-squid}
       APP_SECRET: ${APP_SECRET:?APP_SECRET must be set}
@@ -88,4 +88,4 @@ services:
 
 volumes:
   squid-backups:
-  squid-db:
+  squid-crm-db:

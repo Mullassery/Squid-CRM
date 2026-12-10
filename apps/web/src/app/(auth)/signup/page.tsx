@@ -31,7 +31,7 @@ export default function SignUpPage() {
       <div className="auth-brand">
         <span className="brand-mark">S</span>
         <div>
-          <div className="brand-name">Squid CRM</div>
+          <div className="brand-name">Squid-CRM</div>
           <div className="brand-workspace">Self-hosted workspace</div>
         </div>
       </div>

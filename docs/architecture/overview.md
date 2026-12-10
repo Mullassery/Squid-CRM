@@ -5,11 +5,11 @@
 ```mermaid
 flowchart LR
   Browser[Next.js web client in apps/web] -->|/api proxy, cookie or API key| API
-  subgraph Rust["squid-server (Axum + Tokio)"]
+  subgraph Rust["squid-crm-server (Axum + Tokio)"]
     API[/"/graphql /metadata /rest /auth /files /healthz"/]
-    AUTH[squid-auth]
-    CORE[squid-core]
-    DBLAYER[squid-db]
+    AUTH[squid-crm-auth]
+    CORE[squid-crm-core]
+    DBLAYER[squid-crm-db]
   end
   API --> AUTH
   API --> CORE
@@ -32,8 +32,8 @@ flowchart LR
 sequenceDiagram
   participant C as Client
   participant A as Axum router
-  participant Auth as squid-auth
-  participant Repo as squid-db
+  participant Auth as squid-crm-auth
+  participant Repo as squid-crm-db
   participant P as PostgreSQL
 
   C->>A: POST /rest/people (API key or cookie)

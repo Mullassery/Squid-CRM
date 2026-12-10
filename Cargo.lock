@@ -2752,7 +2752,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "squid-api"
+name = "squid-crm-api"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -2771,9 +2771,9 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "sqlx",
- "squid-auth",
- "squid-core",
- "squid-db",
+ "squid-crm-auth",
+ "squid-crm-core",
+ "squid-crm-db",
  "tokio",
  "tower",
  "tower-http",
@@ -2782,7 +2782,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "squid-auth"
+name = "squid-crm-auth"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -2795,14 +2795,14 @@ dependencies = [
  "rand 0.8.8",
  "serde",
  "sha2 0.11.3",
- "squid-core",
+ "squid-crm-core",
  "thiserror",
  "tokio",
  "uuid",
 ]
 
 [[package]]
-name = "squid-core"
+name = "squid-crm-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -2818,7 +2818,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "squid-db"
+name = "squid-crm-db"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -2830,7 +2830,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "sqlx",
- "squid-core",
+ "squid-crm-core",
  "thiserror",
  "tokio",
  "tracing",
@@ -2838,7 +2838,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "squid-server"
+name = "squid-crm-server"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
@@ -2849,9 +2849,9 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sqlx",
- "squid-api",
- "squid-core",
- "squid-db",
+ "squid-crm-api",
+ "squid-crm-core",
+ "squid-crm-db",
  "tokio",
  "tracing",
  "tracing-subscriber",

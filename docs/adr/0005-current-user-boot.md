@@ -31,7 +31,7 @@ permission model yet.
 
 ## Consequences
 
-- The Squid boot query validates and returns real identity/workspace data.
+- The Squid-CRM boot query validates and returns real identity/workspace data.
 - Settings that depend on permissions, billing or SSO will render in a
   restricted/empty state, not with fabricated entitlements.
 - `ApiKey.role` still serialises the internal role enum (GraphQL name
