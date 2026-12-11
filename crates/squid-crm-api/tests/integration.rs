@@ -1,7 +1,7 @@
 //! Integration tests against a real PostgreSQL instance.
 //!
 //! Requires `TEST_DATABASE_URL`, e.g.
-//!   TEST_DATABASE_URL=postgres://$USER@127.0.0.1:5432/squid_test cargo test
+//!   TEST_DATABASE_URL=postgres://$USER@127.0.0.1:5432/squid_crm_test cargo test
 //!
 //! Each test creates its own workspace/user, so tests are safe to run in
 //! parallel against one database.
@@ -18,7 +18,7 @@ use tower::ServiceExt;
 fn database_url() -> String {
     std::env::var("TEST_DATABASE_URL").expect(
         "TEST_DATABASE_URL must be set to run integration tests \
-         (e.g. postgres://$USER@127.0.0.1:5432/squid_test)",
+         (e.g. postgres://$USER@127.0.0.1:5432/squid_crm_test)",
     )
 }
 
@@ -821,6 +821,22 @@ async fn graphql_login_flow_and_people_query() {
     )
     .await;
     assert_eq!(people.status, StatusCode::OK);
+    // A browser signed in before the cookie was renamed stays signed in.
+    let legacy = send(
+        &app,
+        json_request(
+            "POST",
+            "/graphql",
+            json!({ "query": "{ people { totalCount } }" }),
+        )
+        .with_cookie(&session_cookie.replace("squid-crm-session=", "squid-session=")),
+    )
+    .await;
+    assert!(
+        legacy.body["errors"].is_null(),
+        "legacy cookie: {}",
+        legacy.body
+    );
     let list = people.body["data"]["people"]["edges"]
         .as_array()
         .expect("people edges");
@@ -7150,7 +7166,7 @@ async fn s3_storage_round_trip_uses_mock_endpoint() {
     let (endpoint, store) = mock_s3_server().await;
     let app = test_app_with_s3(Some(S3Config {
         endpoint,
-        bucket: "squid-test".to_string(),
+        bucket: "squid-crm-test".to_string(),
         region: "us-east-1".to_string(),
         access_key_id: "test-key".to_string(),
         secret_access_key: "test-secret".to_string(),
@@ -7546,8 +7562,8 @@ async fn webhook_retries_transient_failure_with_stable_event_id() {
     let first_body: Value = serde_json::from_slice(&first.0).expect("first json");
     let second_body: Value = serde_json::from_slice(&second.0).expect("second json");
     assert_eq!(first_body["id"], second_body["id"]);
-    assert_eq!(first.1["x-squid-attempt"], "1");
-    assert_eq!(second.1["x-squid-attempt"], "2");
+    assert_eq!(first.1["x-squid-crm-attempt"], "1");
+    assert_eq!(second.1["x-squid-crm-attempt"], "2");
     assert_eq!(first.1["idempotency-key"], second.1["idempotency-key"]);
 
     use hmac::{Hmac, KeyInit, Mac};
@@ -7557,7 +7573,21 @@ async fn webhook_retries_transient_failure_with_stable_event_id() {
         mac.update(&first.0);
         format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
     };
-    assert_eq!(first.1["x-squid-signature"], expected);
+    assert_eq!(first.1["x-squid-crm-signature"], expected);
+    // Receivers that read the pre-rename names keep working.
+    for name in [
+        "event",
+        "event-id",
+        "schema-version",
+        "workspace-id",
+        "signature",
+        "attempt",
+    ] {
+        assert_eq!(
+            first.1[format!("x-squid-{name}").as_str()],
+            first.1[format!("x-squid-crm-{name}").as_str()]
+        );
+    }
 }
 
 #[tokio::test]

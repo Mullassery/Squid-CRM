@@ -96,7 +96,7 @@ export default function SettingsGeneralPage() {
           <p className="muted">
             The browser talks to this Next.js app, which proxies <span className="mono">/api/*</span>{" "}
             to the Rust server. Authentication uses the HttpOnly{" "}
-            <span className="mono">squid-session</span> cookie.
+            <span className="mono">squid-crm-session</span> cookie.
           </p>
           <div className="code-block">/api</div>
           <div className="inline-actions">

@@ -3,7 +3,7 @@
 | ID | Status | Decision | Context | Consequences |
 | --- | --- | --- | --- | --- |
 | D-002 | Proposed | Stack: stable Rust + Tokio + Axum + SQLx + Postgres + `async-graphql` + `utoipa`; alternatives only via ADR. | Brief mandates this unless evidence says otherwise. | Defined in Phase 3. |
-| D-003 | Accepted | Build a Squid-owned Next.js + TypeScript frontend under `apps/web` instead of shipping a vendored UI. | A first-party UI keeps the product surface aligned with the Rust API. | The web app is independently deployable and uses the `squid-session` cookie. |
+| D-003 | Accepted | Build a Squid-CRM-owned Next.js + TypeScript frontend under `apps/web` instead of shipping a vendored UI. | A first-party UI keeps the product surface aligned with the Rust API. | The web app is independently deployable and uses the `squid-crm-session` cookie. |
 | D-004 | Proposed | Multi-tenancy: replicate schema-per-workspace + core schema; enforce tenant context in one choke point; deny-by-default. | Schema-per-workspace with a shared core schema; strongest isolation. | Requires dynamic SQLx-generated per-schema queries. |
 | D-005 | Proposed | Dynamic GraphQL/REST schemas generated from metadata, not hand-written. | Metadata drives the API surface; hand-written static schemas drift. | Larger Phase 4 spike; `async-graphql` dynamic API evaluated. |
 | D-006 | Accepted | Enterprise-gated features (SSO/SAML/OIDC provisioning, billing, some admin) are **out of scope** unless a commercial licence is obtained. | Cannot legally port `@license Enterprise` files. | These areas are marked "excluded (licence)" in the limitation list. |

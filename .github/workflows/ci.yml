@@ -15,17 +15,17 @@ jobs:
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: squid_test
+          POSTGRES_DB: squid_crm_test
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U postgres -d squid_test"
+          --health-cmd "pg_isready -U postgres -d squid_crm_test"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 20
 
     env:
-      TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/squid_test
+      TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/squid_crm_test
 
     steps:
       - uses: actions/checkout@v4

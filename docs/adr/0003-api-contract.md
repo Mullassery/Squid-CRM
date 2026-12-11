@@ -21,7 +21,7 @@ server also supports direct REST and GraphQL consumers.
    cursor format, filter/order grammar and permission checks against real
    PostgreSQL.
 4. **First-party web client.** The frontend lives in `apps/web`, proxies `/api`
-   to the Rust server and uses the `squid-session` cookie. It is not a vendored
+   to the Rust server and uses the `squid-crm-session` cookie. It is not a vendored
    third-party UI.
 5. **Metadata-driven direction.** Object, field, view and role metadata drive the
    API. Typed GraphQL generation for custom objects remains future work; the

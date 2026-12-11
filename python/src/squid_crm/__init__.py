@@ -8,19 +8,20 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import warnings
 from typing import Any, Dict, Optional
 
 from .adapters import person_activation_payload, to_pycustomerhub_event
 
 __version__ = "0.3.1"
 
-__all__ = ["SquidClient", "SquidError", "person_activation_payload", "to_pycustomerhub_event", "__version__"]
+__all__ = ["SquidCrmClient", "SquidCrmError", "person_activation_payload", "to_pycustomerhub_event", "__version__"]
 
 _RETRYABLE_STATUS = {408, 425, 429, 500, 502, 503, 504}
 _SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 
 
-class SquidError(RuntimeError):
+class SquidCrmError(RuntimeError):
     """Raised when the Squid-CRM API returns an error response."""
 
     def __init__(self, message: str, status: Optional[int] = None, body: Any = None):
@@ -29,7 +30,7 @@ class SquidError(RuntimeError):
         self.body = body
 
 
-class SquidClient:
+class SquidCrmClient:
     """Small dependency-free client for the Squid-CRM REST/GraphQL API.
 
     ``api_key`` is the bearer token returned by the API-key lifecycle
@@ -142,9 +143,9 @@ class SquidClient:
                 if attempt + 1 < attempts and retryable:
                     time.sleep(self._retry_delay(attempt, None))
                     continue
-                raise SquidError(str(error.reason)) from error
+                raise SquidCrmError(str(error.reason)) from error
 
-        raise SquidError("request failed after retries")
+        raise SquidCrmError("request failed after retries")
 
     def _retry_delay(self, attempt: int, headers: Any) -> float:
         retry_after = headers.get("Retry-After") if headers is not None else None
@@ -156,13 +157,13 @@ class SquidClient:
         return min(self.retry_backoff * (2**attempt), 5.0)
 
     @staticmethod
-    def _http_error(status: int, raw: bytes) -> SquidError:
+    def _http_error(status: int, raw: bytes) -> SquidCrmError:
         try:
             body = json.loads(raw)
         except ValueError:
             body = raw.decode("utf-8", errors="replace")
         message = body.get("messages") if isinstance(body, dict) else body
-        return SquidError(str(message), status=status, body=body)
+        return SquidCrmError(str(message), status=status, body=body)
 
     def graphql(
         self,
@@ -180,7 +181,7 @@ class SquidClient:
             correlation_id=correlation_id,
         )
         if isinstance(response, dict) and response.get("errors"):
-            raise SquidError(str(response["errors"]), body=response)
+            raise SquidCrmError(str(response["errors"]), body=response)
         return response.get("data") if isinstance(response, dict) else response
 
     def list_people(
@@ -239,3 +240,19 @@ class SquidClient:
             idempotency_key=idempotency_key or str(uuid.uuid4()),
             correlation_id=correlation_id,
         )
+
+
+_RENAMED = {"SquidClient": "SquidCrmClient", "SquidError": "SquidCrmError"}
+
+
+def __getattr__(name: str) -> Any:
+    """Resolve pre-rename class names (PEP 562), with a deprecation warning."""
+    new = _RENAMED.get(name)
+    if new is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    warnings.warn(
+        f"squid_crm.{name} is renamed squid_crm.{new}",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return globals()[new]

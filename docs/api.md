@@ -24,7 +24,7 @@ prefixes above from the browser origin allowed by `FRONTEND_URL`.
 ### Sessions
 
 `POST /auth/signup` and `POST /auth/signin` return an access/refresh token pair
-and set an HttpOnly `squid-session` cookie:
+and set an HttpOnly `squid-crm-session` cookie:
 
 ```json
 {

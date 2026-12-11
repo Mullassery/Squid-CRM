@@ -13,7 +13,7 @@ CREATE TABLE IF NOT EXISTS core.erased_subjects (
 );
 
 -- Art. 18 restriction ('all') and Art. 21 objection ('direct_marketing').
--- Squid-CRM::Db::restricted_person_ids lists them for anything that activates people.
+-- Squid::Db::restricted_person_ids lists them for anything that activates people.
 CREATE TABLE IF NOT EXISTS core.processing_restrictions (
     workspace_id UUID NOT NULL REFERENCES core.workspaces(id) ON DELETE CASCADE,
     person_id    UUID NOT NULL,

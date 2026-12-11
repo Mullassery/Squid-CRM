@@ -11,7 +11,7 @@
 processing_activities:
   - id: squid_crm_records
     repository: Squid-CRM
-    controller: "TODO(controller): who deploys Squid"
+    controller: "TODO(controller): who deploys Squid-CRM"
     description: >-
       CRM records of people and companies, with notes, tasks and activity.
       Changes are sent to PyCustomerHub as signed webhooks. Data-subject

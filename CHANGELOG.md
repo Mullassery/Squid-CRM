@@ -13,6 +13,31 @@ on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the server binary is now **`squid-crm-server`** (was `squid-server`); the
   Dockerfile and docker-compose file use the new name. Update any service
   definitions that start `squid-server` directly.
-- Unchanged for compatibility: the `SQUID_*` environment variables, HTTP
-  header and cookie names, database columns, and the Python SDK's
-  `SquidClient` / `SquidError` classes.
+- The remaining Squid names now say Squid-CRM. The old ones keep working:
+
+  | Was | Now | Old name |
+  |---|---|---|
+  | `SQUID_BACKUP_KEY`, `SQUID_DSR_SECRET` | `SQUID_CRM_BACKUP_KEY`, `SQUID_CRM_DSR_SECRET` | read when the new one is unset |
+  | `squid-session` cookie | `squid-crm-session` | accepted; cleared on sign-out |
+  | `x-squid-*` webhook headers | `x-squid-crm-*` | both are sent |
+  | `squid_person_id` DSR identifier | `squid_crm_person_id` | accepted |
+  | `squid-config.v1`, `squid-schedule.v1` | `squid-crm-config.v1`, `squid-crm-schedule.v1` | accepted |
+  | `squid-<time>.mbk` backups | `squid-crm-<time>.mbk` | listed, restored and pruned |
+  | `SquidClient`, `SquidError` (Python) | `SquidCrmClient`, `SquidCrmError` | work, with a `DeprecationWarning` |
+
+- `deploy/squid-schedule.example.yaml` is `deploy/squid-crm-schedule.example.yaml`
+  and docker-compose mounts it and `privacy/` under `/etc/squid-crm`. A customised
+  schedule that names `/etc/squid/...` paths needs them updated.
+- `backup`, `restore` and `privacy-check` report `"system": "squid-crm"`.
+- Kept, because changing them would detach or orphan existing data: the
+  docker-compose volumes (`squid-db`, `squid-backups`), the default database name
+  (`squid`), the erasure tombstone prefix, and the event names PyCustomerHub
+  stores (`squid.person`, source `squid-webhook`).
+
+### Fixed
+
+- docker-compose uses the `squid-db` volume again. The crate rename had pointed
+  it at a new, empty `squid-crm-db` volume.
+- docker-compose passes the DSR secret to the server; `/api/dsr/tasks` could not
+  be enabled there before.
+- The OpenAPI document named a session cookie the server never used.

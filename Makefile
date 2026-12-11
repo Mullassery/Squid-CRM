@@ -1,5 +1,5 @@
 SHELL := /bin/bash
-TEST_DATABASE_URL ?= postgres://postgres:postgres@127.0.0.1:5432/squid_test
+TEST_DATABASE_URL ?= postgres://postgres:postgres@127.0.0.1:5432/squid_crm_test
 
 .PHONY: help build check fmt clippy test test-integration db-up db-down run smoke web-install web-dev web-check
 

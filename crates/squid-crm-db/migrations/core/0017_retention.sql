@@ -1,4 +1,4 @@
--- Retention plans applied (squid-crm-server retention). Counts only: no person
+-- Retention plans applied (squid-server retention). Counts only: no person
 -- ids, emails or content.
 CREATE TABLE IF NOT EXISTS core.retention_runs (
     id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),

@@ -3,14 +3,14 @@
 
 use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::{AppendHeaders, IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use squid_crm_auth::{hash_password, verify_password};
 use squid_crm_core::{AppError, AppResult, User, Workspace};
 
-use crate::{clear_session_cookie, resolve_auth, session_cookie, AppState, AuthTokenPair};
+use crate::{clear_session_cookies, resolve_auth, session_cookie, AppState, AuthTokenPair};
 
 #[derive(Debug, Deserialize)]
 pub struct SignupInput {
@@ -147,10 +147,10 @@ pub async fn signout(
         }
     }
 
-    let cookie = clear_session_cookie(state.config.cookie_secure);
+    let cookies = clear_session_cookies(state.config.cookie_secure);
     Ok((
         StatusCode::OK,
-        [(header::SET_COOKIE, cookie)],
+        AppendHeaders(cookies.map(|cookie| (header::SET_COOKIE, cookie))),
         Json(json!({ "success": true })),
     )
         .into_response())

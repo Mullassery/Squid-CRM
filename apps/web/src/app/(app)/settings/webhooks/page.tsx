@@ -342,7 +342,7 @@ export default function WebhooksPage() {
               className="input"
               value={form.targetUrl}
               onChange={(event) => setForm((current) => ({ ...current, targetUrl: event.target.value }))}
-              placeholder="https://example.com/hooks/squid"
+              placeholder="https://example.com/hooks/squid-crm"
             />
           </Field>
           <Field

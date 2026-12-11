@@ -12,7 +12,7 @@
 //!
 //! Backups are `pg_dump` custom-format dumps of every workspace, encrypted
 //! with AES-256-GCM in the `MBK1` format shared across the stack (key in
-//! `SQUID_BACKUP_KEY`, 32 bytes base64). Restoring an older backup brings
+//! `SQUID_CRM_BACKUP_KEY`, 32 bytes base64). Restoring an older backup brings
 //! back people erased since it was taken, so a restore re-applies every
 //! erasure tombstone held by the database it replaces. Reports carry counts
 //! and outcome codes only.
@@ -37,10 +37,14 @@ use uuid::Uuid;
 
 pub const MAGIC: &[u8; 4] = b"MBK1";
 const CHUNK: usize = 1 << 20;
-pub const CONFIG_SCHEMA: &str = "squid-config.v1";
-pub const SCHEDULE_SCHEMA: &str = "squid-schedule.v1";
+pub const CONFIG_SCHEMA: &str = "squid-crm-config.v1";
+pub const SCHEDULE_SCHEMA: &str = "squid-crm-schedule.v1";
+/// Names from before the Squid-CRM rename, still accepted when reading.
+pub const LEGACY_CONFIG_SCHEMA: &str = "squid-config.v1";
+pub const LEGACY_SCHEDULE_SCHEMA: &str = "squid-schedule.v1";
+const LEGACY_PREFIX: &str = "squid-";
 pub const REDACTED: &str = "<redacted>";
-const PREFIX: &str = "squid-";
+const PREFIX: &str = "squid-crm-";
 
 /// Configuration tables, in import order. Every one has an `id` primary key.
 pub const CONFIG_TABLES: &[&str] = &[
@@ -78,11 +82,12 @@ pub const EXPORT_ONLY: &[&str] = &[
 pub fn load_backup_key(raw: Option<&str>) -> anyhow::Result<[u8; 32]> {
     let raw = match raw {
         Some(r) => r.to_string(),
-        None => std::env::var("SQUID_BACKUP_KEY").unwrap_or_default(),
+        None => squid_crm_core::config::env_renamed("SQUID_CRM_BACKUP_KEY", "SQUID_BACKUP_KEY")
+            .unwrap_or_default(),
     };
     let raw = raw.trim();
     if raw.is_empty() {
-        bail!("SQUID_BACKUP_KEY is not set (32 bytes, base64); or pass --unencrypted");
+        bail!("SQUID_CRM_BACKUP_KEY is not set (32 bytes, base64); or pass --unencrypted");
     }
     let normalised: String = raw
         .chars()
@@ -95,10 +100,10 @@ pub fn load_backup_key(raw: Option<&str>) -> anyhow::Result<[u8; 32]> {
         .collect();
     let bytes = base64::engine::general_purpose::STANDARD_NO_PAD
         .decode(normalised)
-        .context("SQUID_BACKUP_KEY is not valid base64")?;
+        .context("SQUID_CRM_BACKUP_KEY is not valid base64")?;
     bytes
         .try_into()
-        .map_err(|_| anyhow!("SQUID_BACKUP_KEY must decode to 32 bytes"))
+        .map_err(|_| anyhow!("SQUID_CRM_BACKUP_KEY must decode to 32 bytes"))
 }
 
 fn aad(index: u64, last: bool) -> Vec<u8> {
@@ -293,17 +298,21 @@ pub fn backups_in(dir: &Path) -> Vec<PathBuf> {
             it.filter_map(|e| e.ok().map(|e| e.path()))
                 .filter(|p| {
                     let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                    name.starts_with(PREFIX) && (name.ends_with(".mbk") || name.ends_with(".dump"))
+                    taken_at(p).is_some() && (name.ends_with(".mbk") || name.ends_with(".dump"))
                 })
                 .collect()
         })
         .unwrap_or_default();
-    files.sort();
+    // By time, not name: pre-rename backups use another prefix.
+    files.sort_by_key(|p| taken_at(p));
     files
 }
 
 pub fn taken_at(path: &Path) -> Option<DateTime<Utc>> {
-    let stem = path.file_stem()?.to_str()?.strip_prefix(PREFIX)?;
+    let stem = path.file_stem()?.to_str()?;
+    let stem = stem
+        .strip_prefix(PREFIX)
+        .or_else(|| stem.strip_prefix(LEGACY_PREFIX))?;
     NaiveDateTime::parse_from_str(stem, "%Y%m%dT%H%M%SZ")
         .ok()
         .map(|n| Utc.from_utc_datetime(&n))
@@ -382,7 +391,7 @@ pub async fn backup(
     .await?;
     Ok(json!({
         "schema": "backup-run.v1",
-        "system": "squid",
+        "system": "squid-crm",
         "file": name,
         "bytes": bytes,
         "encrypted": key.is_some(),
@@ -404,7 +413,7 @@ pub async fn restore(
         .await
         .unwrap_or_default();
     let encrypted = file.extension().and_then(|e| e.to_str()) == Some("mbk");
-    let work = std::env::temp_dir().join(format!("squid-restore-{}", Uuid::new_v4()));
+    let work = std::env::temp_dir().join(format!("squid-crm-restore-{}", Uuid::new_v4()));
     std::fs::create_dir(&work)?;
     let outcome = (|| -> anyhow::Result<()> {
         let raw = work.join("dump");
@@ -461,7 +470,7 @@ pub async fn restore(
     .await?;
     Ok(json!({
         "schema": "restore-run.v1",
-        "system": "squid",
+        "system": "squid-crm",
         "file": file.file_name().and_then(|n| n.to_str()),
         "encrypted": encrypted,
         "tombstones": tombstones.len(),
@@ -597,7 +606,10 @@ async fn columns(pool: &PgPool, table: &str) -> anyhow::Result<Vec<String>> {
 }
 
 pub async fn config_import(pool: &PgPool, doc: &Value, dry_run: bool) -> anyhow::Result<Value> {
-    if doc.get("schema").and_then(Value::as_str) != Some(CONFIG_SCHEMA) {
+    if !matches!(
+        doc.get("schema").and_then(Value::as_str),
+        Some(CONFIG_SCHEMA | LEGACY_CONFIG_SCHEMA)
+    ) {
         bail!("expected schema {CONFIG_SCHEMA}");
     }
     let tables = doc
@@ -843,7 +855,7 @@ pub async fn privacy_check(
     record(pool, "privacy-check", status, &summary).await?;
     Ok(json!({
         "schema": "privacy-check.v1",
-        "system": "squid",
+        "system": "squid-crm",
         "status": status,
         "checks": checks,
         "at": now,
@@ -887,7 +899,10 @@ pub fn parse_every(text: &str) -> anyhow::Result<chrono::Duration> {
 }
 
 pub fn load_schedule(doc: &Value) -> anyhow::Result<Vec<Job>> {
-    if doc.get("schema").and_then(Value::as_str) != Some(SCHEDULE_SCHEMA) {
+    if !matches!(
+        doc.get("schema").and_then(Value::as_str),
+        Some(SCHEDULE_SCHEMA | LEGACY_SCHEDULE_SCHEMA)
+    ) {
         bail!("expected schema {SCHEDULE_SCHEMA}");
     }
     let mut jobs: Vec<Job> = Vec::new();
@@ -965,7 +980,9 @@ fn opt_str<'a>(with: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
 
 /// A plan file, or `targets` (one file or a list) plus `policy` run through
 /// `pyprivacycore retention-plan` and merged.
-pub fn plan_from(with: &Map<String, Value>) -> anyhow::Result<Option<squid_crm_db::retention::Plan>> {
+pub fn plan_from(
+    with: &Map<String, Value>,
+) -> anyhow::Result<Option<squid_crm_db::retention::Plan>> {
     if let Some(path) = opt_str(with, "plan") {
         return Ok(Some(serde_json::from_str(&std::fs::read_to_string(path)?)?));
     }
@@ -1045,7 +1062,7 @@ async fn run_kind(ctx: &OpsContext, job: &Job) -> anyhow::Result<Value> {
                 opt_str(with, "workspace").map(str::parse).transpose()?,
             )
             .await?;
-            let out = PathBuf::from(opt_str(with, "out").unwrap_or("squid-config.yaml"));
+            let out = PathBuf::from(opt_str(with, "out").unwrap_or("squid-crm-config.yaml"));
             if let Some(parent) = out.parent() {
                 std::fs::create_dir_all(parent)?;
             }
@@ -1364,10 +1381,13 @@ mod tests {
         let back = merge_secrets(&out, Some(&stored), "d").unwrap();
         assert_eq!(back["auth"]["api_key"], "k1");
         assert!(merge_secrets(&out, None, "d").is_err());
-        std::env::set_var("SQUID_TEST_KEY", "k2");
-        let via_env = merge_secrets(&json!({"api_key_env": "SQUID_TEST_KEY"}), None, "d").unwrap();
+        std::env::set_var("SQUID_CRM_TEST_KEY", "k2");
+        let via_env =
+            merge_secrets(&json!({"api_key_env": "SQUID_CRM_TEST_KEY"}), None, "d").unwrap();
         assert_eq!(via_env, json!({"api_key": "k2"}));
-        assert!(merge_secrets(&json!({"api_key_env": "SQUID_TEST_MISSING"}), None, "d").is_err());
+        assert!(
+            merge_secrets(&json!({"api_key_env": "SQUID_CRM_TEST_MISSING"}), None, "d").is_err()
+        );
     }
 
     #[test]
@@ -1399,7 +1419,7 @@ mod tests {
 
     #[test]
     fn prune_keeps_the_newest_backup() {
-        let dir = std::env::temp_dir().join(format!("squid-prune-{}", Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("squid-crm-prune-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         for stamp in ["20261101T000000Z", "20261120T000000Z", "20261208T000000Z"] {
             std::fs::write(dir.join(format!("{PREFIX}{stamp}.mbk")), b"x").unwrap();
@@ -1409,5 +1429,28 @@ mod tests {
         assert_eq!(backups_in(&dir).len(), 1);
         assert_eq!(prune(&dir, 0, now + chrono::Duration::days(99)).unwrap(), 0);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pre_rename_backups_and_documents_are_still_read() {
+        let dir = std::env::temp_dir().join(format!("squid-crm-legacy-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // The pre-rename file is the newest, whatever its prefix sorts like.
+        for name in [
+            "squid-crm-20261101T000000Z.mbk",
+            "squid-20261208T000000Z.mbk",
+        ] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let files = backups_in(&dir);
+        assert_eq!(files.len(), 2);
+        assert!(files[1].ends_with("squid-20261208T000000Z.mbk"));
+        let now = Utc.with_ymd_and_hms(2026, 12, 9, 0, 0, 0).unwrap();
+        assert_eq!(prune(&dir, 14, now).unwrap(), 1);
+        assert!(backups_in(&dir)[0].ends_with("squid-20261208T000000Z.mbk"));
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert!(load_schedule(&json!({"schema": "squid-schedule.v1", "jobs": []})).is_ok());
+        assert!(load_schedule(&json!({"schema": "other.v1", "jobs": []})).is_err());
     }
 }

@@ -1,6 +1,6 @@
 -- Audiences: named, persisted person filters backed by the SAME FilterExpr
--- AST the REST query engine compiles (see squid-crm-core::FilterExpr and
--- squid-crm-db::compile_filter). Membership is never stored; it is always
+-- AST the REST query engine compiles (see squid-core::FilterExpr and
+-- squid-db::compile_filter). Membership is never stored; it is always
 -- re-materialized through compile_filter so segments can never diverge from
 -- the query engine. Exports are versioned snapshots (audience_version) for
 -- offline/portable hand-off (e.g. Voxora campaign import).

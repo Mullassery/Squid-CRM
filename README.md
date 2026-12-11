@@ -83,8 +83,8 @@ cargo test --workspace
 
 # Rust integration tests need a real PostgreSQL database
 docker compose up -d db
-docker compose exec db createdb -U postgres squid_test
-TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/squid_test \
+docker compose exec db createdb -U postgres squid_crm_test
+TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/squid_crm_test \
   cargo test --workspace
 
 # Frontend type-check, lint and production build
@@ -107,7 +107,7 @@ cd apps/web && npm run check
 | --- | --- |
 | **Auth** | Signup/signin/signout, Argon2id, HS256 access + login JWTs, opaque rotating refresh tokens, hashed session cookies, bearer auth, API-key lifecycle |
 | **Web client** | Dashboard, global search, standard and custom record CRUD, archive/restore, CSV import/export, files, plus settings for members, roles, API keys, webhooks, data model, views and jobs |
-| **Data API** | `/graphql` and `/rest` accept API keys or the `squid-session` cookie |
+| **Data API** | `/graphql` and `/rest` accept API keys or the `squid-crm-session` cookie |
 | **Tenancy** | Schema per workspace, validated schema identifiers, membership re-check on every request |
 | **Objects** | People, companies, opportunities, tasks, notes, task/note targets and workspace members with CRUD, batch, soft-delete/restore, merge and null-clearing updates |
 | **Queries** | Cursor pagination, `order_by` / `orderBy` grammar, scalar and nested relation filters, relation ordering, `groupBy` with view-based paging |
@@ -137,7 +137,7 @@ framework dependency. The main surfaces are:
 | Settings | `/settings`, members, roles, API keys, webhooks, data model, views, custom objects, jobs, GraphQL console and profile |
 
 The browser talks to the Next.js server, which proxies `/api/*` to the Rust API
-and keeps the HttpOnly `squid-session` cookie same-origin. See
+and keeps the HttpOnly `squid-crm-session` cookie same-origin. See
 [`docs/frontend.md`](./docs/frontend.md) for architecture and conventions.
 
 ## Architecture
@@ -186,7 +186,7 @@ and the ADRs in [`docs/adr/`](./docs/adr).
   downloads.
 - GraphQL: `/graphql` for data and `/metadata` for metadata, roles, API keys,
   webhooks, views, files and admin jobs.
-- Auth: signup/signin sets an HttpOnly `squid-session` cookie. Data APIs also
+- Auth: signup/signin sets an HttpOnly `squid-crm-session` cookie. Data APIs also
   accept `Authorization: Bearer api_...` API keys. User access tokens are for
   `/metadata` only.
 - Proxy: the web client forwards `/api/*` to `BACKEND_URL`, so browser requests
@@ -222,9 +222,9 @@ contains the erased person; there is no automatic expiry for the rest yet.
 
 Squid-CRM carries out its part of GDPR data-subject requests sent by [PyDSR](https://github.com/Mullassery/PyDSR). PyDSR posts a signed `dsr-task.v1` to `POST /api/dsr/tasks?workspace_id=<uuid>`:
 
-- **Signature:** the `X-DSR-Signature` header carries an HMAC under `SQUID_DSR_SECRET`. Signatures older than 5 minutes are rejected.
-- **Authentication:** the route needs no API key, because it authenticates by signature. If `SQUID_DSR_SECRET` is unset, it answers 503.
-- **Finding the subject:** people are matched by email (primary or additional, case-insensitive), phone number, or a `squid_person_id` identifier. Soft-deleted people are included, because a soft delete still holds their data.
+- **Signature:** the `X-DSR-Signature` header carries an HMAC under `SQUID_CRM_DSR_SECRET`. Signatures older than 5 minutes are rejected.
+- **Authentication:** the route needs no API key, because it authenticates by signature. If `SQUID_CRM_DSR_SECRET` is unset, it answers 503.
+- **Finding the subject:** people are matched by email (primary or additional, case-insensitive), phone number, or a `squid_crm_person_id` identifier. Soft-deleted people are included, because a soft delete still holds their data.
 
 | Request | What Squid-CRM does |
 |---|---|
@@ -271,12 +271,12 @@ outcome codes only, and each run is logged in `core.ops_runs`.
 
 | Command | What it does |
 |---|---|
-| `squid-crm-server backup --dir D [--keep-days N] [--unencrypted]` | `pg_dump` of every workspace (custom format), encrypted with AES-256-GCM using `SQUID_BACKUP_KEY` (32 bytes, base64), mode `0600`. Deletes backups older than `--keep-days`; the newest always stays. The password reaches `pg_dump` through the environment |
+| `squid-crm-server backup --dir D [--keep-days N] [--unencrypted]` | `pg_dump` of every workspace (custom format), encrypted with AES-256-GCM using `SQUID_CRM_BACKUP_KEY` (32 bytes, base64), mode `0600`. Deletes backups older than `--keep-days`; the newest always stays. The password reaches `pg_dump` through the environment |
 | `squid-crm-server restore FILE --yes` | `pg_restore --clean` in one transaction, migrations, then re-applies every erasure tombstone the replaced database held: people in the backup who match one are erased again |
-| `squid-crm-server config-export [--workspace ID] [--out F]` | Roles and permission flags, views (fields, filters, sorts, groups), webhooks and audiences as YAML (`squid-config.v1`), plus workspaces and object, field and index metadata for reference. Webhook secrets and other secret fields are `<redacted>`. No records |
+| `squid-crm-server config-export [--workspace ID] [--out F]` | Roles and permission flags, views (fields, filters, sorts, groups), webhooks and audiences as YAML (`squid-crm-config.v1`), plus workspaces and object, field and index metadata for reference. Webhook secrets and other secret fields are `<redacted>`. No records |
 | `squid-crm-server config-import F [--dry-run]` | Upserts roles, views, webhooks and audiences by `id` in one transaction. Workspaces and metadata are skipped: their schemas and columns are created only by the API. A `<redacted>` value keeps the stored one; `secret_env: NAME` reads it from the environment |
 | `squid-crm-server privacy-check [--backup-dir D] [--plan P]` | GDPR data checks below; exits `1` if any fails |
-| `squid-crm-server schedule F [--once \| --run NAME]` | Runs jobs from a `squid-schedule.v1` file: forever, once for what is due (for cron), or one job now. `docker compose` runs it as the `scheduler` service |
+| `squid-crm-server schedule F [--once \| --run NAME]` | Runs jobs from a `squid-crm-schedule.v1` file: forever, once for what is due (for cron), or one job now. `docker compose` runs it as the `scheduler` service |
 
 **Many workspaces.** `pg_dump` takes a lock on every table in one
 transaction, and each workspace has its own schema. With thousands of
@@ -298,7 +298,7 @@ certify anything compliant.
 **Scheduler.** Jobs are `backup`, `retention`, `config-export`,
 `privacy-check` and `command` (another tool, e.g. `pyprivacycore breach
 check`; its exit code is the outcome). See
-[`deploy/squid-schedule.example.yaml`](deploy/squid-schedule.example.yaml).
+[`deploy/squid-crm-schedule.example.yaml`](deploy/squid-crm-schedule.example.yaml).
 `every` takes `s`, `m`, `h` or `d`; `at: "HH:MM"` (UTC) pins daily jobs.
 
 ## Security

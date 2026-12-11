@@ -10,7 +10,7 @@ next move.
 
 **Status:** CODE-SIDE RESOLVED, LIVE TEST PENDING (`docs/ecosystem-issues.md:32`)
 
-**Working-tree update:** PyCustomerHub now exposes signed `POST /v1/squid` ingestion, maps Squid-CRM envelope v1 to OCDS, registers `squid.*` schemas, and enforces edge write-key auth. Live cross-service verification is still pending.
+**Working-tree update:** PyCustomerHub now exposes signed `POST /v1/squid-crm` ingestion, maps Squid-CRM envelope v1 to OCDS, registers `squid.*` schemas, and enforces edge write-key auth. Live cross-service verification is still pending.
 
 ### 1.1 The two sides
 
@@ -23,7 +23,7 @@ next move.
 | Tenancy | `workspaceId` (UUID) | `tenant_id` |
 | Correlation | `x-correlation-id` header + envelope `id` | `correlation_id` (not in captured envelope shape) |
 | Schema registration | none (envelope is fixed v1) | required — event schema must be registered before `POST /events` accepts it |
-| Auth | HMAC-SHA256 signature (`x-squid-signature`) | API key (write-key auth on edge gateway — not deployed) |
+| Auth | HMAC-SHA256 signature (`x-squid-crm-signature`) | API key (write-key auth on edge gateway — not deployed) |
 | Batch | single event per webhook delivery | no batch event endpoint |
 
 ### 1.2 Evidence
@@ -34,11 +34,11 @@ next move.
 
 ### 1.3 What must be agreed
 
-1. **Envelope choice:** Either adopt the OCDS envelope as Squid's outbound webhook envelope (a breaking change to v1), or define a documented field-by-field mapping from Squid-CRM envelope v1 → OCDS `EventEnvelope`.
-2. **Event type + schema registration:** Squid's `type` (e.g. `person.created`) must map to a registered PyCustomerHub event schema name/version. Who registers schemas and when is undecided.
+1. **Envelope choice:** Either adopt the OCDS envelope as Squid-CRM's outbound webhook envelope (a breaking change to v1), or define a documented field-by-field mapping from Squid-CRM envelope v1 → OCDS `EventEnvelope`.
+2. **Event type + schema registration:** Squid-CRM's `type` (e.g. `person.created`) must map to a registered PyCustomerHub event schema name/version. Who registers schemas and when is undecided.
 3. **Identity semantics:** Squid-CRM records carry identity inside `data` (email, phone, external IDs). OCDS requires a top-level `identity[]` array. The mapping must decide which CRM fields become `identity` entries and what namespace each uses.
 4. **Tenancy:** Squid-CRM `workspaceId` → PyCustomerHub `tenant_id`. The relationship (1:1? 1:many? workspace-scoped tenant?) must be documented.
-5. **Correlation:** Squid's `x-correlation-id` + envelope `id` → OCDS correlation semantics.
+5. **Correlation:** Squid-CRM's `x-correlation-id` + envelope `id` → OCDS correlation semantics.
 6. **Auth:** PyCustomerHub edge gateway needs write-key auth before Squid-CRM webhooks can be sent to it unchanged.
 7. **Batch:** PyCustomerHub has no batch event endpoint; Squid-CRM delivers one event per webhook. A batching/buffering decision is needed for high-volume workspaces.
 
@@ -73,9 +73,9 @@ next move.
 ### 2.3 What must be agreed
 
 1. **Idempotency-Key header:** PyReverseETL must be taught to generate and send a stable `Idempotency-Key` per record, scoped to a Squid-CRM workspace, with body-hash semantics. Without this, retries duplicate CRM records.
-2. **Payload contract:** PyReverseETL's per-record JSON must map to Squid's REST create envelope (`data.create<Person>` etc.) or to custom-object `/rest/{object}` create. The exact field allowlist (which person fields, which company fields) must be defined.
+2. **Payload contract:** PyReverseETL's per-record JSON must map to Squid-CRM's REST create envelope (`data.create<Person>` etc.) or to custom-object `/rest/{object}` create. The exact field allowlist (which person fields, which company fields) must be defined.
 3. **Batch vs single-record:** Squid-CRM supports custom-object batch upsert; PyReverseETL posts one record at a time. A batching decision (buffer N records then upsert, or stream single records) affects throughput and idempotency key stability.
-4. **Durable outbox:** PyReverseETL has an idempotency ledger for crash-mid-batch recovery, but no durable outbox for failed Squid-CRM deliveries. The retry/backoff contract must match Squid's bounded webhook retry semantics.
+4. **Durable outbox:** PyReverseETL has an idempotency ledger for crash-mid-batch recovery, but no durable outbox for failed Squid-CRM deliveries. The retry/backoff contract must match Squid-CRM's bounded webhook retry semantics.
 5. **Encryption:** PyReverseETL's `Encrypt` compliance action is unresolved — PII masking before egress to Squid-CRM is not guaranteed.
 
 ### 2.4 Owner of next move
@@ -146,8 +146,8 @@ next move.
 1. **Custom-object schema contract:** What object name(s), field names/types, and relation fields will ClusterAudienceKit segments and PyTagManager findings write to Squid-CRM? This must be defined before either can write to Squid-CRM without ad-hoc fields.
 2. **Activation path:** ClusterAudienceKit → PyReverseETL → Squid-CRM, or direct ClusterAudienceKit → Squid-CRM custom-object REST? The expected path (via PyReverseETL) depends on blocker #2 being resolved first.
 3. **Field mapping:** Segment fields (segment_id, segment_name, customer_id, score, RFM class) and finding fields (finding_id, tag_id, container_id, severity, confidence) must map to Squid-CRM custom-object field definitions.
-4. **Batch/upsert:** Both segmentation and findings are batch-oriented. Squid's custom-object `/rest/{object}/upsert` supports this, but the batch size, frequency, and idempotency key strategy must be agreed.
-5. **Generated GraphQL:** If consumers need GraphQL access to custom objects, Squid's generated typed GraphQL schema for custom objects is deferred (known limitation). REST is the interim path.
+4. **Batch/upsert:** Both segmentation and findings are batch-oriented. Squid-CRM's custom-object `/rest/{object}/upsert` supports this, but the batch size, frequency, and idempotency key strategy must be agreed.
+5. **Generated GraphQL:** If consumers need GraphQL access to custom objects, Squid-CRM's generated typed GraphQL schema for custom objects is deferred (known limitation). REST is the interim path.
 
 ### 4.4 Owner of next move
 

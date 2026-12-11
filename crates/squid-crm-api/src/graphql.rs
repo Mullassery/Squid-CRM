@@ -41,10 +41,10 @@ use crate::auth::{normalize_email, unique_subdomain};
 use crate::current_user::{self, User, Workspace, WorkspaceMemberGql};
 use crate::sorting::{sort_records, SortTerm};
 use crate::{
-    clear_session_cookie, resolve_auth_with_policy, session_cookie, AppState, AuthTokenPair,
+    clear_session_cookies, resolve_auth_with_policy, session_cookie, AppState, AuthTokenPair,
 };
 
-pub type SquidSchema = Schema<QueryRoot, MutationRoot, EmptySubscription>;
+pub type SquidCrmSchema = Schema<QueryRoot, MutationRoot, EmptySubscription>;
 
 #[derive(Clone)]
 pub struct GqlCtx {
@@ -600,11 +600,13 @@ impl From<PersonUpdateInputGql> for UpdatePersonInput {
                 additional_emails: emails.additional_emails.unwrap_or_default(),
             }),
             job_title: input.job_title,
-            linkedin_link: input.linkedin_link.map_value(|links| squid_crm_core::Links {
-                primary_link_label: links.primary_link_label.unwrap_or_default(),
-                primary_link_url: links.primary_link_url.unwrap_or_default(),
-                secondary_links: links.secondary_links.unwrap_or_default(),
-            }),
+            linkedin_link: input
+                .linkedin_link
+                .map_value(|links| squid_crm_core::Links {
+                    primary_link_label: links.primary_link_label.unwrap_or_default(),
+                    primary_link_url: links.primary_link_url.unwrap_or_default(),
+                    secondary_links: links.secondary_links.unwrap_or_default(),
+                }),
             phones: input.phones.map_value(|phones| squid_crm_core::Phones {
                 primary_phone_number: phones.primary_phone_number.unwrap_or_default(),
                 primary_phone_country_code: phones.primary_phone_country_code.unwrap_or_default(),
@@ -2104,8 +2106,8 @@ pub(crate) fn content_type_for(filename: &str) -> &'static str {
     }
 }
 
-fn schema() -> &'static SquidSchema {
-    static SCHEMA: OnceLock<SquidSchema> = OnceLock::new();
+fn schema() -> &'static SquidCrmSchema {
+    static SCHEMA: OnceLock<SquidCrmSchema> = OnceLock::new();
     SCHEMA.get_or_init(|| Schema::build(QueryRoot, MutationRoot, EmptySubscription).finish())
 }
 
@@ -8098,9 +8100,10 @@ pub async fn graphql_handler(
             }
         }
         Some(CookieAction::Clear) => {
-            let cookie = clear_session_cookie(state.config.cookie_secure);
-            if let Ok(value) = HeaderValue::from_str(&cookie) {
-                response.headers_mut().append(header::SET_COOKIE, value);
+            for cookie in clear_session_cookies(state.config.cookie_secure) {
+                if let Ok(value) = HeaderValue::from_str(&cookie) {
+                    response.headers_mut().append(header::SET_COOKIE, value);
+                }
             }
         }
         None => {}
@@ -8124,6 +8127,6 @@ const PLAYGROUND_HTML: &str = r#"<!DOCTYPE html>
 #[allow(dead_code)]
 fn _assert_send_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<SquidSchema>();
+    assert_send_sync::<SquidCrmSchema>();
     assert_send_sync::<GqlCtx>();
 }

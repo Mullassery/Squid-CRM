@@ -14,7 +14,7 @@ Status labels: **OPEN**, **FIXED IN WORKING TREE**, **BLOCKED**, **UNVERIFIED**,
 | --- | --- | --- | --- |
 | Squid-CRM | CRM system of record, REST/GraphQL API, webhooks | OPEN / FIXED IN WORKING TREE | See section 2. |
 | PyReverseETL | Warehouse-to-CRM/marketing activation | CODE-SIDE RESOLVED, LIVE PENDING | Native Squid-CRM adapter now posts native person/company payloads with a stable `Idempotency-Key` and `X-Correlation-Id`, reusing the key on retries. Mock-tested; no live Squid-CRM account was used. Standard-object creates are create-only. Encryption compliance action remains unresolved. |
-| PyCustomerHub | Event ingestion, CDP, profile/audience pipeline | CODE-SIDE RESOLVED, LIVE PENDING | Signed `POST /v1/squid` adapter maps envelope v1 to OCDS, registers `squid.*` schemas, maps workspace→tenant, and verifies HMAC. Edge write-key auth is implemented. No live PyCustomerHub stack was used. |
+| PyCustomerHub | Event ingestion, CDP, profile/audience pipeline | CODE-SIDE RESOLVED, LIVE PENDING | Signed `POST /v1/squid-crm` adapter maps envelope v1 to OCDS, registers `squid.*` schemas, maps workspace→tenant, and verifies HMAC. Edge write-key auth is implemented. No live PyCustomerHub stack was used. |
 | PyTagShield | Consent-aware event validation, pseudonymization, routing | CODE-SIDE RESOLVED, LIVE PENDING | Runnable Axum server and event-only consent contract (`pytagshield.consent.v1`) are implemented. Squid-CRM is not a consent authority and records do not carry consent columns. No live Squid-CRM test yet. |
 | PyTagManager | GTM/tag diagnosis and structured findings | PARTIAL | Versioned `tagManagerFinding` schema and write plan are defined. Squid-CRM metadata acceptance and live write test remain. |
 | ClusterAudienceKit | Segmentation, scoring, streaming audiences | PARTIAL | Versioned `audienceSegments` / `audienceSegmentMemberships` schemas and a batched lookup/upsert plan are defined. No HTTP client; Squid-CRM acceptance and live write test remain. |
@@ -25,7 +25,7 @@ Status labels: **OPEN**, **FIXED IN WORKING TREE**, **BLOCKED**, **UNVERIFIED**,
 
 | Issue | Status | Evidence |
 | --- | --- | --- |
-| CI smoke test fails because `scripts/smoke.sh` uses `mktemp -t squid-smoke` without an `XXXXXX` template. | FIXED IN WORKING TREE | GNU `mktemp` reports `too few X's in template 'squid-smoke'`. |
+| CI smoke test fails because `scripts/smoke.sh` uses `mktemp -t squid-crm-smoke` without an `XXXXXX` template. | FIXED IN WORKING TREE | GNU `mktemp` reports `too few X's in template 'squid-crm-smoke'`. |
 | REST writes are not idempotent; retrying a create can duplicate records. | FIXED IN WORKING TREE | No `Idempotency-Key` handling or deduplication table at audit time. |
 | Webhook delivery is fire-and-forget with a single attempt. | FIXED IN WORKING TREE | `emit_webhooks` now retries with bounded backoff and records attempts in `core.webhook_deliveries`. |
 | Webhook failures are not observable and there is no dead-letter queue. | PARTIAL | Attempts, last status/error, terminal state and replayable bodies are stored in `core.webhook_deliveries`; admin listing/manual replay and a background retry worker exist; ordering and retention policy remain open. |

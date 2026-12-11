@@ -25,7 +25,10 @@ use axum::routing::{get, patch, post};
 use axum::Router;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use squid_crm_auth::{hash_token, AuthContext, TokenKind, TokenService, SESSION_COOKIE_NAME};
+use squid_crm_auth::{
+    hash_token, AuthContext, TokenKind, TokenService, LEGACY_SESSION_COOKIE_NAME,
+    SESSION_COOKIE_NAME,
+};
 use squid_crm_core::{AppError, Config};
 use squid_crm_db::Db;
 use squid_crm_db::IdempotencyClaim;
@@ -666,7 +669,7 @@ pub async fn resolve_auth_with_policy(
         }
     }
 
-    let token = extract_cookie(headers, SESSION_COOKIE_NAME)?;
+    let token = extract_session_token(headers)?;
     let session = state
         .db
         .find_session_by_hash(&hash_token(&token))
@@ -713,6 +716,12 @@ pub fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     None
 }
 
+/// The session token: the current cookie, or the pre-rename one.
+pub fn extract_session_token(headers: &HeaderMap) -> Option<String> {
+    extract_cookie(headers, SESSION_COOKIE_NAME)
+        .or_else(|| extract_cookie(headers, LEGACY_SESSION_COOKIE_NAME))
+}
+
 pub fn session_cookie(
     token: &str,
     expires_at: chrono::DateTime<chrono::Utc>,
@@ -728,9 +737,14 @@ pub fn session_cookie(
     cookie
 }
 
-pub fn clear_session_cookie(secure: bool) -> String {
+/// Expire the session cookie under both its current and pre-rename names.
+pub fn clear_session_cookies(secure: bool) -> [String; 2] {
+    [SESSION_COOKIE_NAME, LEGACY_SESSION_COOKIE_NAME].map(|name| expired_cookie(name, secure))
+}
+
+fn expired_cookie(name: &str, secure: bool) -> String {
     let mut cookie = format!(
-        "{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT"
+        "{name}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT"
     );
     if secure {
         cookie.push_str("; Secure");
@@ -748,11 +762,25 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             axum::http::header::COOKIE,
-            HeaderValue::from_static("a=1; squid-session=abc123; b=2"),
+            HeaderValue::from_static("a=1; squid-crm-session=abc123; b=2"),
         );
         assert_eq!(
             extract_cookie(&headers, SESSION_COOKIE_NAME),
             Some("abc123".to_string())
+        );
+    }
+
+    #[test]
+    fn session_token_prefers_current_cookie_and_accepts_legacy() {
+        let with = |value: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(axum::http::header::COOKIE, HeaderValue::from_static(value));
+            extract_session_token(&headers)
+        };
+        assert_eq!(with("squid-session=old"), Some("old".to_string()));
+        assert_eq!(
+            with("squid-session=old; squid-crm-session=new"),
+            Some("new".to_string())
         );
     }
 

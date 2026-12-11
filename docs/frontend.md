@@ -25,7 +25,7 @@ BACKEND_URL=http://localhost:3000
 
 - Sign in and sign up call `POST /auth/signin` and `POST /auth/signup` through
   the proxy.
-- The server sets an HttpOnly `squid-session` cookie on the web origin.
+- The server sets an HttpOnly `squid-crm-session` cookie on the web origin.
 - `src/proxy.ts` redirects unauthenticated visitors to `/signin` and signed-in
   visitors away from `/signin` and `/signup`.
 - `useSession` loads `GET /rest/me` and exposes the user, workspace and role.

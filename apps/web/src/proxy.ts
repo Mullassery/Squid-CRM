@@ -1,10 +1,13 @@
 import { NextResponse, type NextRequest } from "next/server";
 
-const SESSION_COOKIE = "squid-session";
+// The second name predates the Squid-CRM rename; the server accepts both.
+const SESSION_COOKIES = ["squid-crm-session", "squid-session"];
 
 export function proxy(request: NextRequest) {
   const { pathname } = request.nextUrl;
-  const hasSession = Boolean(request.cookies.get(SESSION_COOKIE)?.value);
+  const hasSession = SESSION_COOKIES.some((name) =>
+    Boolean(request.cookies.get(name)?.value),
+  );
   const isAuthPage = pathname === "/signin" || pathname === "/signup";
 
   if (pathname === "/") {

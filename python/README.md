@@ -7,9 +7,9 @@ pip install squid-crm
 ```
 
 ```python
-from squid_crm import SquidClient
+from squid_crm import SquidCrmClient
 
-client = SquidClient("https://crm.example.com", api_key="...")
+client = SquidCrmClient("https://crm.example.com", api_key="...")
 client.create_person({
     "name": {"firstName": "Ada", "lastName": "Lovelace"},
     "emails": {"primaryEmail": "ada@example.com"},

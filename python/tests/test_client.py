@@ -8,7 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from squid_crm import SquidClient, SquidError  # noqa: E402
+from squid_crm import SquidCrmClient, SquidCrmError  # noqa: E402
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -38,7 +38,15 @@ def _respond(handler, status, payload=None, headers=None):
     handler.wfile.write(raw)
 
 
-class SquidClientTests(unittest.TestCase):
+class SquidCrmClientTests(unittest.TestCase):
+    def test_pre_rename_class_names_still_work(self):
+        import squid_crm
+
+        with self.assertWarns(DeprecationWarning):
+            self.assertIs(squid_crm.SquidClient, SquidCrmClient)
+        with self.assertWarns(DeprecationWarning):
+            self.assertIs(squid_crm.SquidError, SquidCrmError)
+
     def serve(self, callback):
         server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
         server.callback = callback
@@ -59,7 +67,7 @@ class SquidClientTests(unittest.TestCase):
             _respond(handler, 201, {"data": {"createPerson": {"id": "p1"}}})
 
         server, base = self.serve(callback)
-        result = SquidClient(base, api_key="key").create_person(
+        result = SquidCrmClient(base, api_key="key").create_person(
             "Ada", "Lovelace", "ada@example.com"
         )
 
@@ -77,7 +85,7 @@ class SquidClientTests(unittest.TestCase):
                 _respond(handler, 201, {"data": {"createPerson": {"id": "p1"}}})
 
         server, base = self.serve(callback)
-        result = SquidClient(base, retry_backoff=0).create_person(
+        result = SquidCrmClient(base, retry_backoff=0).create_person(
             "Ada", "Lovelace", "ada@example.com"
         )
 
@@ -95,7 +103,7 @@ class SquidClientTests(unittest.TestCase):
                 _respond(handler, 200, {"data": [], "totalCount": 0})
 
         server, base = self.serve(callback)
-        result = SquidClient(base, retry_backoff=0).list_people()
+        result = SquidCrmClient(base, retry_backoff=0).list_people()
 
         self.assertEqual(result["totalCount"], 0)
         self.assertEqual(len(server.requests), 2)
@@ -106,8 +114,8 @@ class SquidClientTests(unittest.TestCase):
             _respond(handler, 503, {"messages": ["busy"]})
 
         server, base = self.serve(callback)
-        with self.assertRaises(SquidError) as raised:
-            SquidClient(base, retry_backoff=0).request(
+        with self.assertRaises(SquidCrmError) as raised:
+            SquidCrmClient(base, retry_backoff=0).request(
                 "POST", "/rest/people", {"name": {}}
             )
 
@@ -119,8 +127,8 @@ class SquidClientTests(unittest.TestCase):
             _respond(handler, 403, {"messages": ["Missing authentication token"]})
 
         _, base = self.serve(callback)
-        with self.assertRaises(SquidError) as raised:
-            SquidClient(base).list_people()
+        with self.assertRaises(SquidCrmError) as raised:
+            SquidCrmClient(base).list_people()
 
         self.assertEqual(raised.exception.status, 403)
         self.assertEqual(
@@ -132,8 +140,8 @@ class SquidClientTests(unittest.TestCase):
             _respond(handler, 200, {"errors": [{"message": "nope"}]})
 
         _, base = self.serve(callback)
-        with self.assertRaises(SquidError):
-            SquidClient(base).graphql("{ currentUser { id } }")
+        with self.assertRaises(SquidCrmError):
+            SquidCrmClient(base).graphql("{ currentUser { id } }")
 
 
 if __name__ == "__main__":

@@ -1,5 +1,12 @@
 use std::env;
 
+/// Read a variable that was renamed: the current name, else the old one. An
+/// empty value counts as unset.
+pub fn env_renamed(name: &str, legacy: &str) -> Option<String> {
+    let get = |key: &str| env::var(key).ok().filter(|v| !v.trim().is_empty());
+    get(name).or_else(|| get(legacy))
+}
+
 /// Runtime configuration, loaded from the environment.
 ///
 /// Secrets are never logged. `jwt_secret` must be supplied by the operator.
@@ -108,4 +115,28 @@ fn s3_from_env() -> Result<Option<S3Config>, String> {
         access_key_id: resolved["S3_ACCESS_KEY_ID"].clone(),
         secret_access_key: resolved["S3_SECRET_ACCESS_KEY"].clone(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::env_renamed;
+
+    #[test]
+    fn renamed_variables_fall_back_to_the_old_name() {
+        std::env::set_var("SQUID_TEST_RENAMED", "old");
+        assert_eq!(
+            env_renamed("SQUID_CRM_TEST_RENAMED", "SQUID_TEST_RENAMED").as_deref(),
+            Some("old")
+        );
+        std::env::set_var("SQUID_CRM_TEST_RENAMED", "");
+        assert_eq!(
+            env_renamed("SQUID_CRM_TEST_RENAMED", "SQUID_TEST_RENAMED").as_deref(),
+            Some("old")
+        );
+        std::env::set_var("SQUID_CRM_TEST_RENAMED", "new");
+        assert_eq!(
+            env_renamed("SQUID_CRM_TEST_RENAMED", "SQUID_TEST_RENAMED").as_deref(),
+            Some("new")
+        );
+    }
 }

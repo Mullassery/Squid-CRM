@@ -94,7 +94,7 @@ export default function ProfilePage() {
       <div className="card" style={{ marginBottom: 20 }}>
         <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           <Alert tone="warning">
-            The session is an HttpOnly cookie (<span className="mono">squid-session</span>) and is
+            The session is an HttpOnly cookie (<span className="mono">squid-crm-session</span>) and is
             not readable from JavaScript. Use sign out to revoke it.
           </Alert>
           <div className="notice">

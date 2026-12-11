@@ -5,10 +5,10 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-DATABASE_URL="${TEST_DATABASE_URL:-postgres://postgres:postgres@127.0.0.1:5432/squid_test}"
+DATABASE_URL="${TEST_DATABASE_URL:-postgres://postgres:postgres@127.0.0.1:5432/squid_crm_test}"
 PORT="${SMOKE_PORT:-3901}"
 BASE="http://127.0.0.1:${PORT}"
-LOG="$(mktemp "${TMPDIR:-/tmp}/squid-smoke.XXXXXX")"
+LOG="$(mktemp "${TMPDIR:-/tmp}/squid-crm-smoke.XXXXXX")"
 
 cargo build -q -p squid-crm-server
 
@@ -28,49 +28,49 @@ done
 test "$(curl -s "${BASE}/healthz")" = "ok" || { echo "health check failed"; cat "$LOG"; exit 1; }
 
 EMAIL="smoke-$(date +%s)-$$@example.com"
-SIGNUP_STATUS=$(curl -s -o /tmp/squid-smoke-signup.json -w '%{http_code}' \
+SIGNUP_STATUS=$(curl -s -o /tmp/squid-crm-smoke-signup.json -w '%{http_code}' \
   -X POST "${BASE}/auth/signup" -H 'Content-Type: application/json' \
   -d "{\"email\":\"${EMAIL}\",\"password\":\"super-secret-password\",\"workspaceName\":\"Smoke Co\"}")
-test "$SIGNUP_STATUS" = "201" || { echo "signup failed: $SIGNUP_STATUS"; cat /tmp/squid-smoke-signup.json; exit 1; }
+test "$SIGNUP_STATUS" = "201" || { echo "signup failed: $SIGNUP_STATUS"; cat /tmp/squid-crm-smoke-signup.json; exit 1; }
 
-ACCESS_TOKEN=$(python3 -c "import json;print(json.load(open('/tmp/squid-smoke-signup.json'))['tokens']['accessOrWorkspaceAgnosticToken']['token'])")
+ACCESS_TOKEN=$(python3 -c "import json;print(json.load(open('/tmp/squid-crm-smoke-signup.json'))['tokens']['accessOrWorkspaceAgnosticToken']['token'])")
 
-KEY_STATUS=$(curl -s -o /tmp/squid-smoke-key.json -w '%{http_code}' \
+KEY_STATUS=$(curl -s -o /tmp/squid-crm-smoke-key.json -w '%{http_code}' \
   -X POST "${BASE}/metadata" -H "Authorization: Bearer ${ACCESS_TOKEN}" -H 'Content-Type: application/json' \
   -d "{\"query\":\"mutation(\$input: CreateApiKeyInput!) { createApiKey(input:\$input) { id } }\",\"variables\":{\"input\":{\"name\":\"smoke\",\"expiresAt\":\"2035-01-01T00:00:00.000Z\",\"roleId\":\"$(python3 -c 'import uuid;print(uuid.uuid4())')\"}}}")
-test "$KEY_STATUS" = "200" || { echo "api key creation failed: $KEY_STATUS"; cat /tmp/squid-smoke-key.json; exit 1; }
-API_KEY_ID=$(python3 -c "import json;print(json.load(open('/tmp/squid-smoke-key.json'))['data']['createApiKey']['id'])")
+test "$KEY_STATUS" = "200" || { echo "api key creation failed: $KEY_STATUS"; cat /tmp/squid-crm-smoke-key.json; exit 1; }
+API_KEY_ID=$(python3 -c "import json;print(json.load(open('/tmp/squid-crm-smoke-key.json'))['data']['createApiKey']['id'])")
 
-KEY_TOKEN_STATUS=$(curl -s -o /tmp/squid-smoke-key-token.json -w '%{http_code}' \
+KEY_TOKEN_STATUS=$(curl -s -o /tmp/squid-crm-smoke-key-token.json -w '%{http_code}' \
   -X POST "${BASE}/metadata" -H "Authorization: Bearer ${ACCESS_TOKEN}" -H 'Content-Type: application/json' \
   -d "{\"query\":\"mutation(\$id: UUID!, \$expiresAt: String!) { generateApiKeyToken(apiKeyId:\$id, expiresAt:\$expiresAt) { token } }\",\"variables\":{\"id\":\"${API_KEY_ID}\",\"expiresAt\":\"2035-01-01T00:00:00.000Z\"}}")
-test "$KEY_TOKEN_STATUS" = "200" || { echo "api key token creation failed: $KEY_TOKEN_STATUS"; cat /tmp/squid-smoke-key-token.json; exit 1; }
-TOKEN=$(python3 -c "import json;print(json.load(open('/tmp/squid-smoke-key-token.json'))['data']['generateApiKeyToken']['token'])")
+test "$KEY_TOKEN_STATUS" = "200" || { echo "api key token creation failed: $KEY_TOKEN_STATUS"; cat /tmp/squid-crm-smoke-key-token.json; exit 1; }
+TOKEN=$(python3 -c "import json;print(json.load(open('/tmp/squid-crm-smoke-key-token.json'))['data']['generateApiKeyToken']['token'])")
 
-CREATE_STATUS=$(curl -s -o /tmp/squid-smoke-create.json -w '%{http_code}' \
+CREATE_STATUS=$(curl -s -o /tmp/squid-crm-smoke-create.json -w '%{http_code}' \
   -X POST "${BASE}/rest/people" -H "Authorization: Bearer ${TOKEN}" -H 'Content-Type: application/json' \
   -d '{"name":{"firstName":"Ada","lastName":"Lovelace"},"emails":{"primaryEmail":"ada@example.com"}}')
-test "$CREATE_STATUS" = "201" || { echo "create failed: $CREATE_STATUS"; cat /tmp/squid-smoke-create.json; exit 1; }
+test "$CREATE_STATUS" = "201" || { echo "create failed: $CREATE_STATUS"; cat /tmp/squid-crm-smoke-create.json; exit 1; }
 python3 - <<'PY'
 import json
-body = json.load(open('/tmp/squid-smoke-create.json'))
+body = json.load(open('/tmp/squid-crm-smoke-create.json'))
 assert body['data']['createPerson']['name']['firstName'] == 'Ada', body
 print('create OK: createPerson envelope matches contract')
 PY
 
-PERSON_ID=$(python3 -c "import json;print(json.load(open('/tmp/squid-smoke-create.json'))['data']['createPerson']['id'])")
-UPDATE_STATUS=$(curl -s -o /tmp/squid-smoke-update.json -w '%{http_code}' \
+PERSON_ID=$(python3 -c "import json;print(json.load(open('/tmp/squid-crm-smoke-create.json'))['data']['createPerson']['id'])")
+UPDATE_STATUS=$(curl -s -o /tmp/squid-crm-smoke-update.json -w '%{http_code}' \
   -X PATCH "${BASE}/rest/people/${PERSON_ID}" -H "Authorization: Bearer ${TOKEN}" -H 'Content-Type: application/json' \
   -d '{"jobTitle":"Countess"}')
-test "$UPDATE_STATUS" = "200" || { echo "update failed: $UPDATE_STATUS"; cat /tmp/squid-smoke-update.json; exit 1; }
-python3 -c "import json;b=json.load(open('/tmp/squid-smoke-update.json'));assert b['data']['updatePerson']['jobTitle']=='Countess',b;print('update OK: updatePerson envelope matches contract')"
+test "$UPDATE_STATUS" = "200" || { echo "update failed: $UPDATE_STATUS"; cat /tmp/squid-crm-smoke-update.json; exit 1; }
+python3 -c "import json;b=json.load(open('/tmp/squid-crm-smoke-update.json'));assert b['data']['updatePerson']['jobTitle']=='Countess',b;print('update OK: updatePerson envelope matches contract')"
 
-LIST_STATUS=$(curl -s -o /tmp/squid-smoke-list.json -w '%{http_code}' \
+LIST_STATUS=$(curl -s -o /tmp/squid-crm-smoke-list.json -w '%{http_code}' \
   "${BASE}/rest/people?limit=10" -H "Authorization: Bearer ${TOKEN}")
 test "$LIST_STATUS" = "200" || { echo "list failed: $LIST_STATUS"; exit 1; }
 python3 - <<'PY'
 import json
-body = json.load(open('/tmp/squid-smoke-list.json'))
+body = json.load(open('/tmp/squid-crm-smoke-list.json'))
 assert body['totalCount'] == 1, body
 assert body['data']['people'][0]['name']['firstName'] == 'Ada', body
 assert isinstance(body['pageInfo']['startCursor'], str), body
@@ -81,13 +81,13 @@ PY
 
 TOKEN="$ACCESS_TOKEN"
 
-METADATA_STATUS=$(curl -s -o /tmp/squid-smoke-metadata.json -w '%{http_code}' \
+METADATA_STATUS=$(curl -s -o /tmp/squid-crm-smoke-metadata.json -w '%{http_code}' \
   -X POST "${BASE}/metadata" -H "Authorization: Bearer ${TOKEN}" -H 'Content-Type: application/json' \
   -d '{"query":"{ objects(paging:{first:100}) { edges { node { nameSingular fieldsList { name type } } } } getViews { id name type viewFields { fieldMetadataId isVisible position } } currentUser { email currentWorkspace { subdomain activationStatus } } }"}')
-test "$METADATA_STATUS" = "200" || { echo "metadata failed: $METADATA_STATUS"; cat /tmp/squid-smoke-metadata.json; exit 1; }
+test "$METADATA_STATUS" = "200" || { echo "metadata failed: $METADATA_STATUS"; cat /tmp/squid-crm-smoke-metadata.json; exit 1; }
 python3 - <<'PY'
 import json
-body = json.load(open('/tmp/squid-smoke-metadata.json'))
+body = json.load(open('/tmp/squid-crm-smoke-metadata.json'))
 assert 'errors' not in body, body
 objects = body['data']['objects']['edges']
 assert {'person', 'company', 'opportunity', 'task', 'note'} <= {
@@ -122,11 +122,11 @@ assert body['data']['currentUser']['currentWorkspace']['activationStatus'] == 'A
 print('metadata OK: objects, fields, default view and boot user match the frontend')
 PY
 
-UNAUTH_STATUS=$(curl -s -o /tmp/squid-smoke-unauth.json -w '%{http_code}' "${BASE}/rest/people")
+UNAUTH_STATUS=$(curl -s -o /tmp/squid-crm-smoke-unauth.json -w '%{http_code}' "${BASE}/rest/people")
 test "$UNAUTH_STATUS" = "403" || { echo "expected 403, got $UNAUTH_STATUS"; exit 1; }
 python3 - <<'PY'
 import json
-body = json.load(open('/tmp/squid-smoke-unauth.json'))
+body = json.load(open('/tmp/squid-crm-smoke-unauth.json'))
 assert body['statusCode'] == 403, body
 assert body['error'] == 'FORBIDDEN_EXCEPTION', body
 assert body['messages'] == ['Missing authentication token'], body

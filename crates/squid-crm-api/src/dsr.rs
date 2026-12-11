@@ -2,7 +2,7 @@
 //!
 //! `POST /api/dsr/tasks?workspace_id=<uuid>`, signed with
 //! `X-DSR-Signature: t=<unix>,v1=<hex HMAC-SHA256 of "<t>." + body>` under
-//! `SQUID_DSR_SECRET`. No API key: PyDSR authenticates by signature, and the
+//! `SQUID_CRM_DSR_SECRET`. No API key: PyDSR authenticates by signature, and the
 //! route fails closed (503) without a secret. See `squid_crm_db::dsr` for what
 //! each request type does to the data.
 
@@ -22,7 +22,8 @@ use uuid::Uuid;
 
 use crate::AppState;
 
-const SECRET_ENV: &str = "SQUID_DSR_SECRET";
+const SECRET_ENV: &str = "SQUID_CRM_DSR_SECRET";
+const LEGACY_SECRET_ENV: &str = "SQUID_DSR_SECRET";
 const TOLERANCE_SECS: i64 = 300;
 
 #[derive(Debug, Deserialize)]
@@ -79,10 +80,10 @@ pub async fn task(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let Some(secret) = std::env::var(SECRET_ENV).ok().filter(|s| !s.is_empty()) else {
+    let Some(secret) = squid_crm_core::config::env_renamed(SECRET_ENV, LEGACY_SECRET_ENV) else {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
-            "DSR tasks are not configured; set SQUID_DSR_SECRET",
+            "DSR tasks are not configured; set SQUID_CRM_DSR_SECRET",
         );
     };
     let signature = headers
@@ -143,7 +144,8 @@ async fn handle(
     let subject = DsrSubject {
         emails: get("email").into_iter().collect(),
         phones: get("phone").into_iter().collect(),
-        person_ids: get("squid_person_id")
+        person_ids: get("squid_crm_person_id")
+            .or_else(|| get("squid_person_id")) // pre-rename identifier
             .and_then(|p| Uuid::parse_str(p.trim()).ok())
             .into_iter()
             .collect(),

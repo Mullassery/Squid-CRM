@@ -51,6 +51,8 @@ pub fn subject_hash(workspace_id: Uuid, kind: &str, value: &str) -> String {
     let mut h = Sha256::new();
     h.update(
         format!(
+            // Stored in erasure tombstones: never change this prefix, or erased
+            // people would no longer be recognised.
             "squid-erasure:{workspace_id}:{kind}:{}",
             normalise(kind, value)
         )

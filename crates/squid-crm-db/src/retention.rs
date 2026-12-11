@@ -1,4 +1,4 @@
-//! Apply a PyPrivacyCore `retention-plan.v1` to Squid's own data.
+//! Apply a PyPrivacyCore `retention-plan.v1` to Squid-CRM's own data.
 //!
 //! The deployment decides the periods; `privacy/retention-targets.yaml`
 //! lists what Squid-CRM can clean up. Each `DELETE` item removes rows at or

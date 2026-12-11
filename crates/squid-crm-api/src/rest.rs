@@ -257,7 +257,8 @@ pub async fn client_config(State(state): State<AppState>) -> Json<serde_json::Va
         "isConfigVariablesInDbEnabled": true,
         "isImapSmtpCaldavEnabled": true,
         "isEmailingDomainInDemoMode": true,
-        "allowRequestsToSquidIcons": true,
+        "allowRequestsToSquidCrmIcons": true,
+        "allowRequestsToSquidIcons": true, // pre-rename key
         "isBookCallOnboardingStepEnabled": false,
         "isCompanyEnrichmentEnabled": false,
         "isCloudflareIntegrationEnabled": false,
@@ -3507,12 +3508,19 @@ async fn deliver_webhook(
             .post(target_url)
             .header("user-agent", "squid-crm-webhook/1.0")
             .header("content-type", "application/json")
+            .header("x-squid-crm-event", event)
+            .header("x-squid-crm-event-id", event_id.to_string())
+            .header("x-squid-crm-schema-version", "1.0")
+            .header("x-squid-crm-workspace-id", workspace_id.to_string())
+            .header("x-squid-crm-signature", signature)
+            .header("x-squid-crm-attempt", attempt.to_string())
+            .header("idempotency-key", event_id.to_string())
+            // Pre-rename header names, for receivers that still read them.
             .header("x-squid-event", event)
             .header("x-squid-event-id", event_id.to_string())
             .header("x-squid-schema-version", "1.0")
             .header("x-squid-workspace-id", workspace_id.to_string())
             .header("x-squid-signature", signature)
-            .header("idempotency-key", event_id.to_string())
             .header("x-squid-attempt", attempt.to_string())
             .body(body.to_vec())
             .send()

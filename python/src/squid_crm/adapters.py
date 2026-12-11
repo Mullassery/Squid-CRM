@@ -2,8 +2,8 @@
 
 These adapters are intentionally pure functions with no network calls. The
 PyCustomerHub mapping mirrors the canonical OCDS envelope implemented by
-``PyCustomerHub``'s ``POST /v1/squid`` source; the reverse-ETL helper mirrors
-Squid's native person create payload.
+``PyCustomerHub``'s ``POST /v1/squid-crm`` source; the reverse-ETL helper mirrors
+Squid-CRM's native person create payload.
 """
 
 from __future__ import annotations
@@ -54,7 +54,7 @@ def _identity_refs(
     *,
     source: str,
 ) -> list[Dict[str, Any]]:
-    """Normalise a Squid-style identity mapping into OCDS identity claims."""
+    """Normalise a Squid-CRM-style identity mapping into OCDS identity claims."""
     if isinstance(identity, Mapping):
         if "namespace" in identity and "value" in identity:
             items = [identity]

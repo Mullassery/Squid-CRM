@@ -33,7 +33,7 @@ Statuses: **VERIFIED** (executable evidence in this repository), **PARTIAL**
 | ClusterAudienceKit | inbound audience/custom-object sync | Custom-object REST `/rest/{object}` | PARTIAL | Custom-object tables, relation fields, generic CRUD and batch upsert are tested. ClusterAudienceKit now defines `audienceSegments` / `audienceSegmentMemberships` schemas and a write plan; Squid-CRM metadata acceptance/live test remain. |
 | PyTagShield | inbound validated events/records | REST/GraphQL, custom objects | CODE-SIDE RESOLVED, LIVE PENDING | Runnable PyTagShield server and event-only `pytagshield.consent.v1` contract are implemented. Squid-CRM remains a record store, not a consent authority; live verification remains. |
 | PyTagManager | inbound findings storage | Custom-object REST | PARTIAL | Versioned `tagManagerFinding` schema and write plan are defined on the PyTagManager side. Squid-CRM acceptance and live write test remain. |
-| PyCustomerHub | outbound record events | Webhooks + Python adapter | CODE-SIDE RESOLVED, LIVE PENDING | Envelope v1, HMAC signatures, retries and replay are tested. PyCustomerHub now has signed `/v1/squid` ingestion, schema registration and edge auth; live cross-service verification remains. |
+| PyCustomerHub | outbound record events | Webhooks + Python adapter | CODE-SIDE RESOLVED, LIVE PENDING | Envelope v1, HMAC signatures, retries and replay are tested. PyCustomerHub now has signed `/v1/squid-crm` ingestion, schema registration and edge auth; live cross-service verification remains. |
 | QuillSift | none | none | NOT APPLICABLE | No direct data contract; scraping output would arrive through another ecosystem service. |
 | MudFish | none | none | NOT APPLICABLE | No direct data contract; crawling output would arrive through another ecosystem service. |
 | Any counterpart | Python integration | `python/` `squid_crm` client | VERIFIED | 0.3.0 installed from PyPI; import/version and twelve client/adapter tests cover idempotency, correlation and retry headers. REST/GraphQL contract tests live in the Rust suite. |
@@ -43,8 +43,8 @@ Statuses: **VERIFIED** (executable evidence in this repository), **PARTIAL**
 - Standardized outbound webhook envelope:
   - `id`, `type`, `event` (legacy alias), `schemaVersion`, `workspaceId`,
     `occurredAt`, `data`.
-- Added `x-squid-event`, `x-squid-event-id`, `x-squid-schema-version`,
-  `x-squid-workspace-id`, `x-squid-signature` (`sha256=<hex>`), and a versioned
+- Added `x-squid-crm-event`, `x-squid-crm-event-id`, `x-squid-crm-schema-version`,
+  `x-squid-crm-workspace-id`, `x-squid-crm-signature` (`sha256=<hex>`), and a versioned
   user agent.
 - Removed the plaintext `x-webhook-secret` header to avoid leaking stored
   secrets over the wire. Consumers must verify the HMAC signature.
@@ -96,9 +96,9 @@ Statuses: **VERIFIED** (executable evidence in this repository), **PARTIAL**
 ```bash
 cargo fmt --all -- --check
 CARGO_INCREMENTAL=0 cargo clippy --workspace --all-targets -- -D warnings
-TEST_DATABASE_URL=postgres://$USER@127.0.0.1:5432/squid_test \
+TEST_DATABASE_URL=postgres://$USER@127.0.0.1:5432/squid_crm_test \
   CARGO_INCREMENTAL=0 cargo test --workspace
-TEST_DATABASE_URL=postgres://$USER@127.0.0.1:5432/squid_test \
+TEST_DATABASE_URL=postgres://$USER@127.0.0.1:5432/squid_crm_test \
   ./scripts/smoke.sh
 PYTHONPATH=python/src python3 -m unittest discover -s python/tests
 ```
@@ -124,7 +124,7 @@ Last verified result (2026-10-23):
 Runnable reverse-ETL example:
 
 ```bash
-SQUID_BASE_URL=http://127.0.0.1:3000 SQUID_API_KEY=... \
+SQUID_CRM_BASE_URL=http://127.0.0.1:3000 SQUID_CRM_API_KEY=... \
 python3 examples/reverse_etl_person_sync.py <<'JSON'
 {"email": "ada@example.com", "first_name": "Ada", "last_name": "Lovelace"}
 JSON
@@ -133,7 +133,7 @@ JSON
 Runnable webhook example:
 
 ```bash
-SQUID_WEBHOOK_SECRET='the-webhook-secret' \
+SQUID_CRM_WEBHOOK_SECRET='the-webhook-secret' \
   python3 examples/webhook_receiver.py
 # register a webhook at http://127.0.0.1:8099/hook for person.created
 # then create a person through /rest/people or GraphQL createPerson

@@ -1,6 +1,6 @@
-# squid-crm-server schedule deploy/squid-schedule.example.yaml
+# squid-crm-server schedule deploy/squid-crm-schedule.example.yaml
 # Times are UTC. Each run is logged in core.ops_runs (counts and outcomes only).
-schema: squid-schedule.v1
+schema: squid-crm-schedule.v1
 jobs:
   - name: nightly-backup
     run: backup
@@ -14,13 +14,13 @@ jobs:
     every: 1d
     at: "03:00"
     with:
-      targets: /etc/squid/privacy/retention-targets.yaml
-      policy: /etc/squid/retention.yaml
+      targets: /etc/squid-crm/privacy/retention-targets.yaml
+      policy: /etc/squid-crm/retention.yaml
 
   - name: config-snapshot
     run: config-export
     every: 1h
-    with: {out: /backups/squid-config.yaml}
+    with: {out: /backups/squid-crm-config.yaml}
 
   - name: privacy-check
     run: privacy-check
@@ -32,4 +32,4 @@ jobs:
     run: command
     every: 1h
     with:
-      argv: [pyprivacycore, breach, check, /etc/squid/breaches.yaml]
+      argv: [pyprivacycore, breach, check, /etc/squid-crm/breaches.yaml]

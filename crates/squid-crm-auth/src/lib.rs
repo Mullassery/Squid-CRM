@@ -16,7 +16,10 @@ use sha2::{Digest, Sha256};
 use squid_crm_core::{AppError, AppResult, Role};
 use uuid::Uuid;
 
-pub const SESSION_COOKIE_NAME: &str = "squid-session";
+pub const SESSION_COOKIE_NAME: &str = "squid-crm-session";
+/// The cookie's name before the Squid-CRM rename. Still accepted, so people
+/// signed in before an upgrade stay signed in, and cleared on sign-out.
+pub const LEGACY_SESSION_COOKIE_NAME: &str = "squid-session";
 const TOKEN_ISSUER: &str = "squid-crm";
 
 #[derive(Clone)]

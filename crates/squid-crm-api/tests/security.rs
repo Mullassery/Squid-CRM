@@ -1,7 +1,7 @@
 //! Security-focused integration tests (Phase 6 threat-model coverage).
 //!
 //! Requires `TEST_DATABASE_URL`, e.g.
-//!   TEST_DATABASE_URL=postgres://$USER@127.0.0.1:5432/squid_test cargo test --test security
+//!   TEST_DATABASE_URL=postgres://$USER@127.0.0.1:5432/squid_crm_test cargo test --test security
 //!
 //! These tests exercise authorization boundaries, idempotency conflicts,
 //! webhook HMAC verification, and parser-level input rejection through the
@@ -21,7 +21,7 @@ use tower::ServiceExt;
 fn database_url() -> String {
     std::env::var("TEST_DATABASE_URL").expect(
         "TEST_DATABASE_URL must be set to run integration tests \
-         (e.g. postgres://$USER@127.0.0.1:5432/squid_test)",
+         (e.g. postgres://$USER@127.0.0.1:5432/squid_crm_test)",
     )
 }
 

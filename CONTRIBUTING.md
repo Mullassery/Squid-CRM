@@ -25,15 +25,15 @@ cargo test --workspace        # unit tests
 Integration tests need a real database:
 
 ```bash
-createdb squid_test
-TEST_DATABASE_URL=postgres://$USER@127.0.0.1:5432/squid_test \
+createdb squid_crm_test
+TEST_DATABASE_URL=postgres://$USER@127.0.0.1:5432/squid_crm_test \
   cargo test --workspace
 ```
 
 Live smoke test:
 
 ```bash
-TEST_DATABASE_URL=postgres://$USER@127.0.0.1:5432/squid_test ./scripts/smoke.sh
+TEST_DATABASE_URL=postgres://$USER@127.0.0.1:5432/squid_crm_test ./scripts/smoke.sh
 ```
 
 Run the server:

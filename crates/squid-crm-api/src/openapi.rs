@@ -166,7 +166,7 @@ pub fn document() -> Value {
             "securitySchemes": {
                 "bearerAuth": {"type": "http", "scheme": "bearer"},
                 "apiKeyAuth": {"type": "apiKey", "in": "header", "name": "Authorization"},
-                "cookieAuth": {"type": "apiKey", "in": "cookie", "name": "squid_session"}
+                "cookieAuth": {"type": "apiKey", "in": "cookie", "name": "squid-crm-session"}
             }
         },
         "security": [{"bearerAuth": []}, {"apiKeyAuth": []}, {"cookieAuth": []}],
