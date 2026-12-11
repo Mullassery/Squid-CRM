@@ -5,6 +5,13 @@ on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Security
+
+- Web client: Next.js 16.5.1 (from 16.4.3), and patched `cross-spawn` and
+  `minimatch`. The old Next.js made `next build` stop with a security error.
+- Server: `rustix` 1.1.6, and `serde` 1.0.230 in place of a yanked release.
+
+
 ### Changed
 
 - The project is referred to by its repository name, Squid-CRM, throughout.
