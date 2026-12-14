@@ -5,6 +5,8 @@ on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-14
+
 ### Security
 
 - Web client: Next.js 16.5.1 (from 16.4.3), and patched `cross-spawn` and
