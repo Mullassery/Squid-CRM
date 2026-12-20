@@ -113,7 +113,8 @@ note = next(edge['node'] for edge in objects if edge['node']['nameSingular'] == 
 note_fields = {field['name']: field['type'] for field in note['fieldsList']}
 assert note_fields['bodyV2'] == 'RICH_TEXT', note_fields
 views = body['data']['getViews']
-assert len(views) == 5, body
+# One per listed object: people, companies, opportunities, tasks, notes, leads.
+assert len(views) == 6, body
 assert views[0]['name'] == 'All people', body
 assert views[0]['type'] == 'TABLE', body
 assert len(views[0]['viewFields']) == 5, body

@@ -25,7 +25,7 @@ targets:
     actions: [DELETE]
   - id: deleted_people
     description: >-
-      People soft-deleted in the CRM. A soft delete still holds their data;
+      People and leads soft-deleted in the CRM. A soft delete still holds their data;
       this hard-deletes them with the notes and tasks only about them.
     data_category: direct_identifier
     purpose: customer_relationship_management

@@ -1839,7 +1839,7 @@ async fn metadata_objects_match_frontend_fragment() {
         let objects = response.body["data"]["objects"]["edges"]
             .as_array()
             .unwrap();
-        assert_eq!(objects.len(), 8, "seed must be idempotent");
+        assert_eq!(objects.len(), 9, "seed must be idempotent");
         let object = objects
             .iter()
             .map(|edge| &edge["node"])
@@ -4640,7 +4640,7 @@ async fn metadata_object_and_field_writes() {
             .as_array()
             .unwrap()
             .len(),
-        8,
+        9,
         "body: {}",
         objects.body
     );
@@ -5174,7 +5174,7 @@ async fn metadata_object_and_field_writes() {
             .as_array()
             .unwrap()
             .len(),
-        8,
+        9,
         "body: {}",
         after.body
     );

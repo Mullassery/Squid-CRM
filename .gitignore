@@ -32,3 +32,7 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 .venv/
+
+# Browser tests
+test-results/
+playwright-report/

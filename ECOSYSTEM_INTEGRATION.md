@@ -34,6 +34,7 @@ Statuses: **VERIFIED** (executable evidence in this repository), **PARTIAL**
 | PyTagShield | inbound validated events/records | REST/GraphQL, custom objects | CODE-SIDE RESOLVED, LIVE PENDING | Runnable PyTagShield server and event-only `pytagshield.consent.v1` contract are implemented. Squid-CRM remains a record store, not a consent authority; live verification remains. |
 | PyTagManager | inbound findings storage | Custom-object REST | PARTIAL | Versioned `tagManagerFinding` schema and write plan are defined on the PyTagManager side. Squid-CRM acceptance and live write test remain. |
 | PyCustomerHub | outbound record events | Webhooks + Python adapter | CODE-SIDE RESOLVED, LIVE PENDING | Envelope v1, HMAC signatures, retries and replay are tested. PyCustomerHub now has signed `/v1/squid-crm` ingestion, schema registration and edge auth; live cross-service verification remains. |
+| PyOutreach | inbound message events | `/rest/crm/ingest/pyoutreach/*`, posted by PyReverseETL | CODE-SIDE RESOLVED, LIVE PENDING | Intake is tested for order, repeats and late identity; the SQL views were run against both projects' table definitions. The whole chain has not run live. See `docs/pyoutreach-activity.md`. |
 | QuillSift | none | none | NOT APPLICABLE | No direct data contract; scraping output would arrive through another ecosystem service. |
 | MudFish | none | none | NOT APPLICABLE | No direct data contract; crawling output would arrive through another ecosystem service. |
 | Any counterpart | Python integration | `python/` `squid_crm` client | VERIFIED | 0.3.0 installed from PyPI; import/version and twelve client/adapter tests cover idempotency, correlation and retry headers. REST/GraphQL contract tests live in the Rust suite. |
@@ -188,6 +189,18 @@ Required counterpart decisions:
   semantics.
 - PyTagShield should define whether consent decisions are attached to records,
   events, or both.
+
+### What the workspace release needs from the other projects
+
+Squid-CRM works with them as they are. These changes would carry its new data
+further; none is made here.
+
+| Project | Change | Until then |
+| --- | --- | --- |
+| PyCustomerHub | `squid_crm_source.rs` accepts `lead` and `activity` events | They are sent only to webhooks that name them |
+| PyCustomerHub | Tie `opportunity` events to the contact's profile (the event carries `pointOfContactId`) | Deals stay on a profile of their own and cannot be used in an audience of people |
+| PyOutreach | `src/squid.rs` passes on new person and opportunity fields (lifecycle stage, lead source, pipeline, stage name) | Journeys fed directly from Squid-CRM cannot branch on them |
+| PyReverseETL | Allow `leadSource`, `lifecycleStage` and `industry` in the `squid-crm` destination | Use the webhook destination with `/rest/crm/records` |
 
 ## H. Compatibility and next steps
 

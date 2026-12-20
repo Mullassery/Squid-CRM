@@ -19,15 +19,19 @@ The working checklist is `docs/internal/TODO.md`.
 | Route triggers | Deferred. | Deferred |
 | Apps / extension platform | Deferred (SDK is MIT). | Deferred |
 | AI providers / agents | Deferred. | Deferred |
-| Timeline activities | Not implemented. | Not started |
 | Email integrations (Gmail/Graph/IMAP/SMTP) | Not implemented. | Not started |
 | Calendar integrations | Not implemented. | Not started |
 | Connected accounts | Not implemented. | Not started |
-| Dashboards | Not implemented. | Not started |
+| Dashboards | One dashboard per member with a fixed set of widgets; no custom reports or scheduled delivery. | Partial |
 | Audit / event logs | Not implemented. Webhook delivery log exists; no general event-logs module. | Not started |
 | Billing | `@license Enterprise` — excluded. | Excluded (licence) |
 | Admin panel | Largely `@license Enterprise` — excluded. | Excluded (licence) |
 | Workspace invitations | Not implemented. | Partial |
+| Several workspaces per user | A user resolves to one workspace, so the client has no switcher. | Not started |
+| Leads in GraphQL | Leads are served by `/rest/crm` only; not by `/graphql` or `/rest/leads`. | Not started |
+| Stage-required fields on older routes | `/rest/opportunities` and GraphQL can set `stage` without the required fields; `/rest/crm` enforces them. | Known limitation |
+| Fixed CSV columns on older routes | `/rest/{object}/export` and `/import` cover a fixed set of columns; `/rest/crm/export` and `/import` cover all fields. | Known limitation |
+| Audience rules | Defined on name, email, job title and company; not yet on the fields list views can filter by. | Partial |
 | Workspace activation lifecycle | `PENDING_CREATION` / `activateWorkspace` / `signUpInNewWorkspace` not implemented; signup activates directly. | Known limitation |
 | File storage S3 (live provider) | Local PostgreSQL storage with signed URLs; S3-compatible path-style client implemented but not verified against a live provider. | Known limitation |
 | Webhook delivery ordering + long-term retention | Durable `core.webhook_deliveries` log + bounded retries + background retry worker exist; ordering guarantees and retention policy open. | Known limitation |

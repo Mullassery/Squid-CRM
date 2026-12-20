@@ -9,7 +9,11 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{assert_valid_schema, dsr::purge_people, Db};
+use crate::{
+    assert_valid_schema,
+    dsr::{purge_leads, purge_people},
+    Db,
+};
 
 pub const PLAN_SCHEMA: &str = "retention-plan.v1";
 
@@ -189,13 +193,25 @@ impl Db {
             .bind(cutoff)
             .fetch_all(&self.pool)
             .await?;
-            if people.is_empty() {
+            // A lead is a person too.
+            let leads: Vec<Uuid> = if self.has_leads(workspace_id).await? {
+                sqlx::query_scalar(&format!(
+                    "SELECT id FROM {schema}.lead WHERE deleted_at IS NOT NULL AND deleted_at <= $1"
+                ))
+                .bind(cutoff)
+                .fetch_all(&self.pool)
+                .await?
+            } else {
+                Vec::new()
+            };
+            if people.is_empty() && leads.is_empty() {
                 continue;
             }
-            total += people.len() as i64;
+            total += (people.len() + leads.len()) as i64;
             if !dry_run {
                 let mut tx = self.pool.begin().await?;
                 purge_people(&mut tx, &schema, workspace_id, &people).await?;
+                purge_leads(&mut tx, &schema, &leads).await?;
                 tx.commit().await?;
             }
         }

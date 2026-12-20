@@ -37,21 +37,29 @@ User access tokens are not stored in the browser. Sessions are cookie-based.
 
 | Route | Purpose |
 | --- | --- |
-| `/dashboard` | Counts, open pipeline and recent records |
-| `/search` | Ranked full-text search across standard objects |
-| `/objects/[object]` | List, filter, export and import a standard object |
+| `/dashboard` | Home: widgets each member can rearrange |
+| `/pipelines` | Board: drag deals, or move them with the list on each card |
+| `/forecast`, `/reports` | Expected revenue; funnel, won revenue, time in stage, leads, owners, activity |
+| `/tasks`, `/calendar`, `/activities` | Task queues; meetings, deadlines and close dates; workspace timeline |
+| `/communications` | Logged emails and PyOutreach messages, by message or contact |
+| `/audiences` | Audiences, their members and snapshots |
+| `/data-quality` | Checks and duplicate merging |
+| `/search` | Search across all objects |
+| `/objects/[object]` | List: filters, views, columns, grouping, inline and bulk edits, CSV |
 | `/objects/[object]/new` | Create a standard record |
-| `/objects/[object]/[id]` | Detail, related records, archive, restore, delete |
-| `/objects/[object]/[id]/edit` | Edit a standard record |
-| `/custom/[object]` | List custom-object records |
+| `/objects/[object]/[id]` | Record: properties, timeline, related records and tasks; lead conversion, deal stages |
+| `/objects/[object]/[id]/edit` | Form with every field of a standard record |
+| `/custom/[object]` | List, as above |
 | `/custom/[object]/new` | Create a custom-object record |
-| `/custom/[object]/[id]` | Detail, edit, archive and delete a custom record |
+| `/custom/[object]/[id]` | Record, as above |
+| `/custom/[object]/[id]/edit` | Form with every field of a custom record |
 | `/files` | Upload files through signed URLs |
 | `/settings` | Workspace overview and connection |
 | `/settings/members` | Members and role assignment |
 | `/settings/roles` | Custom roles, capabilities and permission flags |
 | `/settings/api-keys` | API-key creation, token generation and revocation |
 | `/settings/webhooks` | Webhook CRUD and delivery replay |
+| `/settings/pipelines` | Pipelines, stages, probabilities and required fields |
 | `/settings/metadata` | Objects, fields and indexes |
 | `/settings/views` | Saved views and field visibility |
 | `/settings/data` | Custom-object overview |
@@ -59,14 +67,16 @@ User access tokens are not stored in the browser. Sessions are cookie-based.
 | `/settings/console` | GraphQL console for advanced operations |
 | `/settings/profile` | Account, session and client configuration |
 
-Standard objects are people, companies, opportunities, tasks, notes, task
-targets and note targets. Custom objects appear automatically in the sidebar.
+Standard objects are leads, people, companies, opportunities, tasks and notes.
+Task and note targets keep their plain tables. Custom objects appear automatically in the sidebar.
 
 ## Data layer
 
 | File | Responsibility |
 | --- | --- |
 | `src/lib/api.ts` | REST client, error envelope parsing, CSV import/export, signed uploads |
+| `src/lib/crm.ts` | Types and client for [`/rest/crm`](./crm-api.md), formatting of money, dates and values |
+| `src/hooks/useCrm.tsx` | What the member may do, favourites, recent records, messages to the user, field catalogues |
 | `src/lib/graphql.ts` | GraphQL client, queries, mutations and fragments |
 | `src/lib/types.ts` | API and domain types |
 | `src/lib/resources.ts` | Standard-object field definitions, form serialization and payload builders |
@@ -75,25 +85,35 @@ targets and note targets. Custom objects appear automatically in the sidebar.
 | `src/hooks/useAsyncData.ts` | Loading/error/reload state for API calls |
 | `src/hooks/useLookups.tsx` | Cached relation labels for people, companies, opportunities, tasks, notes and members |
 
-REST is used for standard-object CRUD, search uses GraphQL, and settings use
-the `/metadata` GraphQL endpoint.
+Lists, records, boards and reports use `/rest/crm`; the full forms use
+`/rest/{object}`; search uses GraphQL, and settings the `/metadata` GraphQL
+endpoint. Lists, forms, filters and CSV mapping are built from the field
+catalogue, so a new custom field needs no change here.
 
 ## Components
 
-- `src/components/app-shell.tsx` — sidebar, search bar, workspace navigation and
-  auth gate.
-- `src/components/ui.tsx` — buttons, fields, badges, modals, alerts, empty states
-  and avatars.
-- `src/components/record-table.tsx` — generic list table with relation links,
-  paging and archive actions.
-- `src/components/record-form.tsx` — generic standard-object form.
-- `src/components/custom-record-form.tsx` — metadata-driven custom-object form.
+- `app-shell.tsx`, `command-search.tsx`, `notifications.tsx`: navigation, search
+  (⌘K or Ctrl+K), quick create, what is due.
+- `records-view.tsx`, `filter-builder.tsx`, `import-dialog.tsx`: lists.
+- `record-workspace.tsx`, `record-panels.tsx`, `timeline.tsx`,
+  `convert-dialog.tsx`, `stage-dialog.tsx`: the record page.
+- `fields.tsx`, `record-dialog.tsx`: show and edit a value of any kind.
+- `charts.tsx`: bar charts with a table view.
+- `ui.tsx`: buttons, badges, dialogs, drawers, alerts and empty states. Dialogs
+  keep the focus and return it.
+- `record-table.tsx`, `record-form.tsx`, `custom-record-form.tsx`, `legacy/`: the
+  full forms and link tables.
 
 ## Design
 
-The UI is server-rendered by Next.js and hydrated on the client. Global styles
-live in `src/app/globals.css`; there is no CSS framework dependency. The layout
-is responsive down to small tablet widths.
+Styles live in `src/app/globals.css`; there is no CSS framework. Colours are
+variables with a light and a dark set. `data-theme` on `<html>` picks one: a
+small script sets it before the first paint from the member's choice (kept in
+`localStorage`) or the system. Use the variables, never a literal colour, or the
+dark theme breaks.
+
+Below 840 px the navigation is a drawer and the calendar a list of days; below
+1180 px the record page shows one column at a time.
 
 ## Checks
 
@@ -104,6 +124,16 @@ npm run lint
 npm run build
 # or all three
 npm run check
+```
+
+Browser tests (Playwright) drive the built application against a real server and
+database. Each test signs up its own workspace.
+
+```bash
+cargo build -p squid-crm-server          # in the repository root
+npx playwright install chromium          # once
+E2E_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/squid_crm_test \
+  npm run test:e2e                       # after npm run build
 ```
 
 ## Configuration reference
@@ -120,7 +150,8 @@ npm run check
   only manage existing members.
 - File listing is not exposed by the API; the files page shows uploads from the
   current session.
-- Created/updated activity feeds, email, calendar, workflows and AI surfaces are
-  not implemented by the backend yet.
+- There is no workspace switcher: the API resolves a user to one workspace.
+- Mail and calendars of other providers are not connected; meetings and emails
+  are logged by hand or arrive from PyOutreach.
 - Advanced view filter/sort/group mutations and some metadata edges are exposed
   through the GraphQL console rather than dedicated forms.

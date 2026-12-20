@@ -460,7 +460,7 @@ fn csv_escape(value: &str) -> String {
     }
 }
 
-fn csv_response(rows: Vec<Vec<String>>) -> AppResult<axum::response::Response> {
+pub(crate) fn csv_response(rows: Vec<Vec<String>>) -> AppResult<axum::response::Response> {
     use axum::response::IntoResponse;
     let body = rows
         .into_iter()
@@ -2139,6 +2139,17 @@ pub async fn delete_opportunity(
     if !deleted {
         return Err(AppError::NotFound("Record not found".to_string()));
     }
+    emit_webhooks(
+        &state,
+        auth.workspace_id,
+        if params.soft_delete {
+            "opportunity.soft_deleted"
+        } else {
+            "opportunity.deleted"
+        },
+        json!({ "id": id }),
+    )
+    .await;
     Ok(Json(
         json!({ "data": { "deleteOpportunity": { "id": id } } }),
     ))
@@ -3359,14 +3370,14 @@ async fn workspace_member_map(
 }
 
 #[derive(Debug, Clone, Copy)]
-enum Capability {
+pub(crate) enum Capability {
     Read,
     Update,
     SoftDelete,
     Destroy,
 }
 
-async fn role_can(
+pub(crate) async fn role_can(
     state: &AppState,
     auth: &squid_crm_auth::AuthContext,
     cap: Capability,
@@ -3395,15 +3406,45 @@ async fn role_can(
 const WEBHOOK_MAX_ATTEMPTS: i32 = 8;
 const WEBHOOK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Events a `*` subscription does not include. PyCustomerHub rejects objects
+/// it does not know, so these go only to webhooks that name them.
+fn named_only(operation: &str) -> bool {
+    operation.starts_with("lead.") || operation.starts_with("activity.")
+}
+
 pub(crate) async fn emit_webhooks(
     state: &AppState,
     workspace_id: Uuid,
     operation: &str,
-    payload: serde_json::Value,
+    mut payload: serde_json::Value,
 ) {
-    let Ok(hooks) = state.db.list_webhooks(workspace_id).await else {
+    let Ok(mut hooks) = state.db.list_webhooks(workspace_id).await else {
         return;
     };
+    hooks.retain(|hook| {
+        hook.operations
+            .iter()
+            .any(|value| value == operation || (value == "*" && !named_only(operation)))
+    });
+    if hooks.is_empty() {
+        return;
+    }
+    if let Some((object, "created" | "updated")) = operation.split_once('.') {
+        let id = payload
+            .get("id")
+            .and_then(|id| id.as_str())
+            .and_then(|id| id.parse().ok());
+        if let (Some(id), Some(fields)) = (id, payload.as_object_mut()) {
+            match state.db.webhook_fields(workspace_id, object, id).await {
+                Ok(extra) => {
+                    for (key, value) in extra.iter().filter_map(|e| e.as_object()).flatten() {
+                        fields.entry(key).or_insert_with(|| value.clone());
+                    }
+                }
+                Err(error) => tracing::warn!(%error, operation, "webhook CRM fields not added"),
+            }
+        }
+    }
     let client = match reqwest::Client::builder()
         .timeout(WEBHOOK_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
@@ -3417,13 +3458,6 @@ pub(crate) async fn emit_webhooks(
     };
 
     for hook in hooks {
-        if !hook
-            .operations
-            .iter()
-            .any(|value| value == operation || value == "*")
-        {
-            continue;
-        }
         let event_id = Uuid::new_v4();
         let occurred_at = chrono::Utc::now();
         let body = serde_json::json!({
@@ -4033,7 +4067,7 @@ pub async fn run_webhook_replay_worker(state: AppState) {
     }
 }
 
-async fn require_capability(
+pub(crate) async fn require_capability(
     state: &AppState,
     headers: &HeaderMap,
     cap: Capability,

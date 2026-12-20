@@ -151,26 +151,31 @@ async fn handle(
             .collect(),
     };
     let people = db.dsr_find_people(workspace_id, &subject).await?;
+    let extra: Vec<(&str, &str)> = task
+        .identifiers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let leads = db.dsr_find_leads(workspace_id, &people, &extra).await?;
     let n = people.len();
     let answer = match task.request_type.as_str() {
         "erasure" => {
-            let extra: Vec<(&str, &str)> = task
-                .identifiers
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str()))
-                .collect();
             db.dsr_erase(workspace_id, &people, &extra, &task.request_id)
                 .await?;
-            if people.is_empty() {
+            if people.is_empty() && !leads.is_empty() {
+                json!({"outcome": "done", "detail": format!("leads:{}", leads.len())})
+            } else if people.is_empty() {
                 json!({"outcome": "not_found", "detail": "tombstoned"})
             } else {
                 json!({"outcome": "done", "detail": format!("people:{n}")})
             }
         }
-        _ if people.is_empty() => json!({"outcome": "not_found"}),
-        "access" | "portability" => {
-            json!({"outcome": "done", "data": db.dsr_export(workspace_id, &people).await?})
+        "access" | "portability" if !(people.is_empty() && leads.is_empty()) => {
+            let mut data = db.dsr_export(workspace_id, &people).await?;
+            data["leads"] = db.dsr_export_leads(workspace_id, &leads).await?;
+            json!({"outcome": "done", "data": data})
         }
+        _ if people.is_empty() => json!({"outcome": "not_found"}),
         "rectification" => match db
             .dsr_rectify(workspace_id, &people, &task.rectification)
             .await?

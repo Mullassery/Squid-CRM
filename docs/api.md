@@ -147,6 +147,11 @@ Companies can be filtered by domain, so a sync can find an existing company
 before choosing between create and `PATCH`:
 `GET /rest/companies?filter=domainName.primaryLinkUrl[eq]:"https://acme.test"`.
 
+### CRM workspace
+
+Lists with nested filters, timelines, pipelines, leads, reports, duplicates and
+CSV with custom fields are under `/rest/crm`: see [`crm-api.md`](./crm-api.md).
+
 ### Query parameters
 
 | Parameter | Meaning |

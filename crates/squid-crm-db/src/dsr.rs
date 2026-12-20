@@ -156,6 +156,61 @@ impl Db {
         Ok(ids)
     }
 
+    /// Every lead matching the subject, and those the people came from.
+    pub async fn dsr_find_leads(
+        &self,
+        workspace_id: Uuid,
+        people: &[Uuid],
+        identifiers: &[(&str, &str)],
+    ) -> anyhow::Result<Vec<Uuid>> {
+        if !self.has_leads(workspace_id).await? {
+            return Ok(Vec::new());
+        }
+        let schema = Self::schema(workspace_id)?;
+        let of = |kind: &str| -> Vec<String> {
+            identifiers
+                .iter()
+                .filter(|(k, _)| *k == kind)
+                .map(|(k, v)| normalise(k, v).trim_start_matches('+').to_string())
+                .filter(|v| !v.is_empty())
+                .collect()
+        };
+        Ok(sqlx::query_scalar(&format!(
+            "SELECT l.id FROM {schema}.lead l
+              WHERE l.converted_person_id = ANY($1) OR lower(btrim(l.primary_email)) = ANY($2)
+                 OR regexp_replace(COALESCE(l.phone, ''), '[^0-9]', '', 'g') = ANY($3)
+                 OR EXISTS (SELECT 1 FROM {schema}.person p WHERE p.id = ANY($1) AND l.primary_email <> ''
+                             AND lower(btrim(l.primary_email)) IN (
+                                SELECT lower(btrim(e)) FROM unnest(array_append(p.additional_emails, p.primary_email)) e))"
+        ))
+        .bind(people)
+        .bind(of("email"))
+        .bind(of("phone"))
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    pub async fn dsr_export_leads(
+        &self,
+        workspace_id: Uuid,
+        leads: &[Uuid],
+    ) -> anyhow::Result<Value> {
+        if leads.is_empty() {
+            return Ok(json!([]));
+        }
+        let schema = Self::schema(workspace_id)?;
+        Ok(sqlx::query_scalar(&format!(
+            "SELECT jsonb_agg(to_jsonb(l) - 'search_vector' || jsonb_build_object('activities',
+                    (SELECT COALESCE(jsonb_agg(to_jsonb(a) ORDER BY a.occurred_at), '[]'::jsonb) FROM {schema}.\"crm$activity\" a
+                      WHERE a.id IN (SELECT activity_id FROM {schema}.\"crm$activity_target\"
+                                      WHERE object_name = 'lead' AND record_id = l.id))))
+               FROM {schema}.lead l WHERE l.id = ANY($1)"
+        ))
+        .bind(leads)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     /// The people's records and what is linked to them, as JSON.
     pub async fn dsr_export(&self, workspace_id: Uuid, people: &[Uuid]) -> anyhow::Result<Value> {
         let schema = Self::workspace_schema_name(workspace_id);
@@ -176,6 +231,8 @@ impl Db {
             "notes": q(format!("SELECT to_jsonb(n) - 'search_vector' FROM {schema}.note n WHERE id IN (SELECT note_id FROM {schema}.note_target WHERE target_person_id = ANY($1))")).await?,
             "tasks": q(format!("SELECT to_jsonb(t) - 'search_vector' FROM {schema}.task t WHERE id IN (SELECT task_id FROM {schema}.task_target WHERE target_person_id = ANY($1))")).await?,
             "opportunities": q(format!("SELECT to_jsonb(o) - 'search_vector' FROM {schema}.opportunity o WHERE point_of_contact_id = ANY($1)")).await?,
+            "activities": q(format!("SELECT to_jsonb(a) FROM {schema}.\"crm$activity\" a WHERE id IN (SELECT activity_id FROM {schema}.\"crm$activity_target\" WHERE object_name = 'person' AND record_id = ANY($1)) ORDER BY occurred_at")).await?,
+            "associations": q(format!("SELECT to_jsonb(a) FROM {schema}.\"crm$association\" a WHERE (from_object = 'person' AND from_id = ANY($1)) OR (to_object = 'person' AND to_id = ANY($1))")).await?,
             "restrictions": q(format!("SELECT jsonb_build_object('scope', scope, 'created_at', created_at) FROM core.processing_restrictions WHERE workspace_id = '{workspace_id}' AND person_id = ANY($1)")).await?,
         }))
     }
@@ -192,6 +249,7 @@ impl Db {
     ) -> anyhow::Result<()> {
         let schema = Self::workspace_schema_name(workspace_id);
         assert_valid_schema(&schema)?;
+        let leads = self.dsr_find_leads(workspace_id, people, extra).await?;
         let mut tx = self.pool.begin().await?;
 
         // Tombstones from the stored people and from the request.
@@ -211,6 +269,25 @@ impl Db {
             if let Ok(phones) = serde_json::from_value::<Phones>(phones.clone()) {
                 for p in phone_values(&phones) {
                     pairs.insert(("phone".into(), subject_hash(workspace_id, "phone", &p)));
+                }
+            }
+        }
+        // A lead may be known by an email its person does not have.
+        let mut lead_emails = Vec::new();
+        if !leads.is_empty() {
+            let stored: Vec<(String, Option<String>)> = sqlx::query_as(&format!(
+                "SELECT primary_email, phone FROM {schema}.lead WHERE id = ANY($1)"
+            ))
+            .bind(&leads)
+            .fetch_all(&mut *tx)
+            .await?;
+            for (email, phone) in stored {
+                if !email.trim().is_empty() {
+                    pairs.insert(("email".into(), subject_hash(workspace_id, "email", &email)));
+                    lead_emails.push(email.trim().to_lowercase());
+                }
+                if let Some(phone) = phone.filter(|p| !p.trim().is_empty()) {
+                    pairs.insert(("phone".into(), subject_hash(workspace_id, "phone", &phone)));
                 }
             }
         }
@@ -235,10 +312,14 @@ impl Db {
         if !people.is_empty() {
             purge_people(&mut tx, &schema, workspace_id, people).await?;
         }
+        if !leads.is_empty() {
+            purge_leads(&mut tx, &schema, &leads).await?;
+        }
 
         // Copies: webhook delivery bodies, cached idempotent responses that
         // mention any of the people.
-        let mut needles: Vec<String> = people.iter().map(|p| p.to_string()).collect();
+        let mut needles: Vec<String> = people.iter().chain(&leads).map(Uuid::to_string).collect();
+        needles.extend(lead_emails);
         for (primary, additional, _) in &stored {
             needles.extend(
                 std::iter::once(primary)
@@ -273,6 +354,17 @@ impl Db {
             .bind(&patterns)
             .execute(&mut *tx)
             .await?;
+            // Timeline entries shared with other records outlive the person's
+            // own (removed by the delete trigger), but not if they name them:
+            // an email logged on a company quotes the sender.
+            sqlx::query(&format!(
+                "DELETE FROM {schema}.\"crm$activity\" a
+                  WHERE lower(concat_ws(' ', a.title, a.body, a.external_id, a.actor::text, a.properties::text))
+                        LIKE ANY($1)"
+            ))
+            .bind(&patterns)
+            .execute(&mut *tx)
+            .await?;
             // Audience export snapshots hold rendered copies of people.
             sqlx::query(
                 "DELETE FROM core.audience_exports e USING core.audiences a
@@ -304,6 +396,10 @@ impl Db {
             }
         }
         let mut tx = self.pool.begin().await?;
+        // The timeline records that the fields changed, not the wrong values.
+        sqlx::query("SET LOCAL squid.redact = 'on'")
+            .execute(&mut *tx)
+            .await?;
         for (key, value) in changes {
             let text = match value {
                 Value::String(s) => s.clone(),
@@ -481,6 +577,34 @@ impl Db {
         }
         Ok(total)
     }
+}
+
+/// Hard-delete leads with the notes and tasks only about them.
+pub(crate) async fn purge_leads(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    schema: &str,
+    leads: &[Uuid],
+) -> anyhow::Result<()> {
+    for item in ["note", "task"] {
+        sqlx::query(&format!(
+            "DELETE FROM {schema}.{item} r
+              WHERE EXISTS (SELECT 1 FROM {schema}.\"crm$association\" l WHERE l.from_object = 'lead'
+                               AND l.from_id = ANY($1) AND l.to_object = '{item}' AND l.to_id = r.id)
+                AND NOT EXISTS (SELECT 1 FROM {schema}.{item}_target x WHERE x.{item}_id = r.id)
+                AND NOT EXISTS (SELECT 1 FROM {schema}.\"crm$association\" l
+                                 WHERE ((l.to_object = '{item}' AND l.to_id = r.id)
+                                     OR (l.from_object = '{item}' AND l.from_id = r.id))
+                                   AND NOT (l.from_object = 'lead' AND l.from_id = ANY($1)))"
+        ))
+        .bind(leads)
+        .execute(&mut **tx)
+        .await?;
+    }
+    sqlx::query(&format!("DELETE FROM {schema}.lead WHERE id = ANY($1)"))
+        .bind(leads)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 pub(crate) async fn purge_people(

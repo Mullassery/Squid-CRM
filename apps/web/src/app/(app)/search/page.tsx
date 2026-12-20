@@ -4,21 +4,16 @@ import { Suspense, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { gql, queries } from "@/lib/graphql";
+import { crm, recordHref } from "@/lib/crm";
+import { useCrm } from "@/hooks/useCrm";
 import { useAsyncData } from "@/hooks/useAsyncData";
 import type { SearchResult } from "@/lib/types";
 import { Badge, Button, EmptyState, LoadingBlock, PageHeader } from "@/components/ui";
 import { Icon } from "@/components/icons";
 
-const objectToResource: Record<string, string> = {
-  person: "people",
-  company: "companies",
-  opportunity: "opportunities",
-  task: "tasks",
-  note: "notes",
-};
-
 const filters = [
   { label: "All", value: "" },
+  { label: "Leads", value: "lead" },
   { label: "People", value: "person" },
   { label: "Companies", value: "company" },
   { label: "Opportunities", value: "opportunity" },
@@ -27,6 +22,7 @@ const filters = [
 ];
 
 function SearchPageInner() {
+  const { config } = useCrm();
   const params = useSearchParams();
   const router = useRouter();
   const initial = params.get("q") ?? "";
@@ -36,23 +32,26 @@ function SearchPageInner() {
   const { data, loading, error } = useAsyncData(
     async () => {
       if (!initial.trim()) return null;
-      return gql<{ search: SearchResult }>(queries.search, {
-        q: initial.trim(),
-        limit: 30,
-      });
+      const [found, leads] = await Promise.all([
+        gql<{ search: SearchResult }>(queries.search, { q: initial.trim(), limit: 30 }),
+        config.leads ? crm.query("lead", { search: initial.trim(), columns: [], limit: 30 }) : null,
+      ]);
+      return [
+        ...found.search.edges.map(({ node }) => ({ object: node.objectNameSingular, id: node.recordId, label: node.label, kind: node.objectLabelSingular }))
+          .filter((hit) => hit.object !== "lead"),
+        ...(leads?.records ?? []).map((lead) => ({ object: "lead", id: lead.id, label: lead.title, kind: "Lead" })),
+      ];
     },
-    [initial],
+    [initial, config.leads],
   );
 
-  const results = (data?.search.edges ?? [])
-    .map((edge) => edge.node)
-    .filter((record) => !type || record.objectNameSingular === type);
+  const results = (data ?? []).filter((record) => !type || record.object === type);
 
   return (
     <>
       <PageHeader
         title="Search"
-        description="One ranked search across people, companies, opportunities, tasks and notes."
+        description="Leads, people, companies, opportunities, tasks, notes and custom objects."
       />
 
       <form
@@ -78,7 +77,7 @@ function SearchPageInner() {
       </form>
 
       <div className="tabs" style={{ marginBottom: 16 }}>
-        {filters.map((filter) => (
+        {filters.filter((f) => f.value !== "lead" || config.leads).map((filter) => (
           <button
             key={filter.value}
             type="button"
@@ -110,18 +109,14 @@ function SearchPageInner() {
         <div className="card">
           <div className="card-header">
             <h2>{results.length} result{results.length === 1 ? "" : "s"}</h2>
-            <span className="faint small">Ranked by PostgreSQL full-text search</span>
           </div>
           <div className="table-wrap">
             <table className="table">
               <tbody>
                 {results.map((record) => {
-                  const resource = objectToResource[record.objectNameSingular];
-                  const href = resource
-                    ? `/objects/${resource}/${record.recordId}`
-                    : `/custom/${record.objectNameSingular}/${record.recordId}`;
+                  const href = recordHref(record.object, record.id);
                   return (
-                    <tr key={`${record.objectNameSingular}-${record.recordId}`}>
+                    <tr key={`${record.object}-${record.id}`}>
                       <td style={{ width: 34 }}>
                         <span className="avatar sm">{record.label.slice(0, 1).toUpperCase()}</span>
                       </td>
@@ -129,12 +124,10 @@ function SearchPageInner() {
                         <Link className="cell-title" href={href}>
                           {record.label}
                         </Link>
-                        <div className="cell-sub mono">{record.recordId}</div>
                       </td>
                       <td style={{ textAlign: "right" }}>
                         <div className="inline-actions" style={{ justifyContent: "flex-end" }}>
-                          <Badge>{record.objectLabelSingular}</Badge>
-                          <span className="faint small">rank {record.tsRank.toFixed(2)}</span>
+                          <Badge>{record.kind}</Badge>
                           <Link className="icon-btn" href={href} aria-label="Open record">
                             <Icon name="chevron-right" size={16} />
                           </Link>

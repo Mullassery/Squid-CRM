@@ -58,7 +58,7 @@ next move.
 
 | Aspect | Squid-CRM (destination) | PyReverseETL (source) |
 |--------|------------------------|----------------------|
-| Transport | REST `/rest/{object}` create, GraphQL `create<Object>`, custom-object REST `/rest/{object}` | Generic webhook destination; CRM adapters (Salesforce/HubSpot/Marketo); Python connector plugins |
+| Transport | REST `/rest/{object}` create, GraphQL `create<Object>`, custom-object REST `/rest/{object}` | Generic webhook destination; CRM adapters (Salesforce/Marketo); Python connector plugins |
 | Idempotency | Workspace-scoped `Idempotency-Key` header with body-hash conflict detection, response replay, expiry | Cannot currently set the `Idempotency-Key` header; posts one record object at a time via generic webhook |
 | Payload shape | Squid-CRM REST create envelope: `data.create<Person>`, `data.create<Company>`, etc. | One record object at a time; no Squid-CRM per-object body contract |
 | Batch | Custom-object `/rest/{object}/upsert` (idempotent, id-present → update, absent → create) | No bulk upsert or durable outbox |
@@ -68,7 +68,7 @@ next move.
 ### 2.2 Evidence
 
 - **Squid-CRM:** Idempotent REST creates are integration-tested (`idempotent_same_key_different_body_conflicts`, `idempotency_key_is_workspace_scoped`). Custom-object batch upsert (`/rest/{object}/upsert`) is integration-tested (D-060). Python client `squid_crm` 0.3.0 on PyPI supports idempotency, correlation, and retry headers (12 tests passing).
-- **PyReverseETL:** Real Rust sync engine with Python bindings and CLI. PostgreSQL/MySQL/S3 as source/destination. Webhook destination with Bearer/API Key/Basic auth and JSON payload construction. CRM adapters for Salesforce/HubSpot/Marketo are **mock-verified only** (not live-account verified). Python connector plugins do **not** run in the Rust core path — they run through `run_with_connector`, which does not write the Rust lineage graph. Encryption compliance action is reported as unresolved (`README:72-73`).
+- **PyReverseETL:** Real Rust sync engine with Python bindings and CLI. PostgreSQL/MySQL/S3 as source/destination. Webhook destination with Bearer/API Key/Basic auth and JSON payload construction. CRM adapters for Salesforce/Marketo are **mock-verified only** (not live-account verified). Python connector plugins do **not** run in the Rust core path — they run through `run_with_connector`, which does not write the Rust lineage graph. Encryption compliance action is reported as unresolved (`README:72-73`).
 
 ### 2.3 What must be agreed
 
