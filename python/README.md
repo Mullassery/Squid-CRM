@@ -10,10 +10,7 @@ pip install squid-crm
 from squid_crm import SquidCrmClient
 
 client = SquidCrmClient("https://crm.example.com", api_key="...")
-client.create_person({
-    "name": {"firstName": "Ada", "lastName": "Lovelace"},
-    "emails": {"primaryEmail": "ada@example.com"},
-})
+client.create_person("Ada", "Lovelace", "ada@example.com", jobTitle="Analyst")
 ```
 
 Mutating requests carry an idempotency key and every request carries a

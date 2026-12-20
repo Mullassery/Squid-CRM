@@ -23,6 +23,11 @@ on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Webhook events `lead.*` and `activity.*`, sent only to hooks that name them.
 - Dark theme, a phone layout, and browser tests (`npm run test:e2e`).
 
+### Fixed
+
+- Python client 0.4.1: the README's `create_person` example works. The client's
+  code is the same as in 0.4.0.
+
 ### Changed
 
 - The web client's navigation, lists and record pages are new. `/rest/{object}`
