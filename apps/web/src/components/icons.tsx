@@ -30,7 +30,28 @@ type IconName =
   | "spark"
   | "download"
   | "upload"
-  | "terminal";
+  | "terminal"
+  | "alert"
+  | "bell"
+  | "board"
+  | "calendar"
+  | "chart"
+  | "chevron-down"
+  | "columns"
+  | "copy"
+  | "filter"
+  | "forecast"
+  | "home"
+  | "mail"
+  | "menu"
+  | "more"
+  | "moon"
+  | "panel"
+  | "phone"
+  | "pulse"
+  | "sort"
+  | "star"
+  | "sun";
 
 const paths: Record<IconName, React.ReactNode> = {
   dashboard: (
@@ -188,6 +209,78 @@ const paths: Record<IconName, React.ReactNode> = {
     <>
       <path d="M12 16V5M7 10l5-5 5 5" />
       <path d="M5 20h14" />
+    </>
+  ),
+  alert: (
+    <>
+      <path d="M12 4 2.8 20h18.4z" />
+      <path d="M12 10v4M12 17v.1" />
+    </>
+  ),
+  bell: (
+    <>
+      <path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15z" />
+      <path d="M10 21h4" />
+    </>
+  ),
+  board: (
+    <>
+      <rect x="3" y="4" width="5" height="16" rx="1.5" />
+      <rect x="10" y="4" width="5" height="11" rx="1.5" />
+      <rect x="17" y="4" width="4" height="7" rx="1.5" />
+    </>
+  ),
+  calendar: (
+    <>
+      <rect x="3.5" y="5" width="17" height="15.5" rx="2" />
+      <path d="M3.5 10h17M8 3v4M16 3v4" />
+    </>
+  ),
+  chart: <path d="M4 20h16M7 16v-5M12 16V6M17 16v-8" />,
+  "chevron-down": <path d="m6 10 6 6 6-6" />,
+  columns: (
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <path d="M9 4v16M15 4v16" />
+    </>
+  ),
+  copy: (
+    <>
+      <rect x="8" y="8" width="12" height="12" rx="2" />
+      <path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3" />
+    </>
+  ),
+  filter: <path d="M4 6h16M7 12h10M10 18h4" />,
+  forecast: (
+    <>
+      <path d="m4 16 5-5 4 3 7-8" />
+      <path d="M15 6h5v5M4 20h16" />
+    </>
+  ),
+  home: <path d="M4 11 12 4l8 7v9h-5v-6H9v6H4z" />,
+  mail: (
+    <>
+      <rect x="3" y="5" width="18" height="14" rx="2" />
+      <path d="m4 7 8 6 8-6" />
+    </>
+  ),
+  menu: <path d="M4 7h16M4 12h16M4 17h16" />,
+  more: <path d="M5 12v.01M12 12v.01M19 12v.01" strokeWidth="3" />,
+  moon: <path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a7 7 0 0 0 10.5 10.5z" />,
+  panel: (
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <path d="M14 4v16" />
+    </>
+  ),
+  phone: <path d="M5 4h4l1.5 5-2.2 1.6a12 12 0 0 0 5.1 5.1L15 13.5l5 1.5v4a1 1 0 0 1-1 1A15 15 0 0 1 4 5a1 1 0 0 1 1-1z" />,
+  pulse: <path d="M3 12h4l3-7 4 14 3-7h4" />,
+  sort: <path d="M8 5v14M4.5 15.5 8 19l3.5-3.5M16 19V5M12.5 8.5 16 5l3.5 3.5" />,
+  star: <path d="m12 4 2.5 5.2 5.7.8-4.1 4 1 5.6L12 16.9l-5.1 2.7 1-5.6-4.1-4 5.7-.8z" />,
+  sun: (
+    <>
+      <circle cx="12" cy="12" r="4" />
+      <path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6 7 7M17 17l1.4 1.4M18.4 5.6 17 7M7 17l-1.4 1.4" />
     </>
   ),
   terminal: (

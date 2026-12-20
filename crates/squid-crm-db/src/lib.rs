@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use regex::Regex;
 use serde::de::DeserializeOwned;
 use sqlx::postgres::PgPoolOptions;
-use sqlx::{PgPool, Postgres, QueryBuilder, Row};
+use sqlx::{Executor, PgPool, Postgres, QueryBuilder, Row};
 use squid_crm_core::{
     Actor, AggregateOperations, ApiKey, Company, CreateCompanyInput, CreateFieldMetadataInput,
     CreateIndexInput, CreateNoteInput, CreateNoteTargetInput, CreateObjectMetadataInput,
@@ -34,6 +34,8 @@ use squid_crm_core::{
 };
 use uuid::Uuid;
 
+pub mod actor;
+pub mod crm;
 pub mod dsr;
 pub mod retention;
 pub use dsr::{DsrSubject, ErasedSubject};
@@ -107,6 +109,11 @@ const CORE_JOBS_SQL: &str = include_str!("../migrations/core/0014_jobs.sql");
 const CORE_AUDIENCES_SQL: &str = include_str!("../migrations/core/0015_audiences.sql");
 const CORE_DSR_SQL: &str = include_str!("../migrations/core/0016_dsr.sql");
 const CORE_RETENTION_SQL: &str = include_str!("../migrations/core/0017_retention.sql");
+const CORE_CRM_SQL: &str = include_str!("../migrations/core/0018_crm_workspace.sql");
+const WORKSPACE_CRM_SQL: &str = include_str!("../migrations/workspace/0009_crm_workspace.sql");
+/// Version recorded in `core.workspace_migrations` for `WORKSPACE_CRM_SQL`.
+const WORKSPACE_CRM_VERSION: i32 = 9;
+const WORKSPACE_LEAD_SQL: &str = include_str!("../migrations/workspace/0010_lead.sql");
 
 #[derive(Debug, Clone)]
 pub struct WebhookDeliveryRecord {
@@ -479,6 +486,10 @@ impl Db {
     pub async fn connect(database_url: &str, max_connections: u32) -> anyhow::Result<Self> {
         let pool = PgPoolOptions::new()
             .max_connections(max_connections)
+            .after_connect(|conn, _| Box::pin(actor::apply(conn)))
+            .before_acquire(|conn, _| {
+                Box::pin(async move { actor::apply(conn).await.map(|()| true) })
+            })
             .connect(database_url)
             .await?;
         Ok(Self { pool })
@@ -516,6 +527,7 @@ impl Db {
             CORE_AUDIENCES_SQL,
             CORE_DSR_SQL,
             CORE_RETENTION_SQL,
+            CORE_CRM_SQL,
         ] {
             result = sqlx::raw_sql(ddl).execute(&mut *conn).await.map(|_| ());
             if result.is_err() {
@@ -529,6 +541,65 @@ impl Db {
             .await;
 
         result?;
+        Ok(())
+    }
+
+    /// Bring workspaces created by an older release up to the current
+    /// workspace schema. Each workspace is migrated once, in a transaction.
+    pub async fn migrate_workspaces(&self) -> anyhow::Result<usize> {
+        let pending: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT w.id FROM core.workspaces w
+               JOIN information_schema.tables t
+                 ON t.table_schema = 'workspace_' || replace(w.id::text, '-', '')
+                AND t.table_name = 'person'
+              WHERE NOT EXISTS (SELECT 1 FROM core.workspace_migrations m
+                                 WHERE m.workspace_id = w.id AND m.version = $1)
+              ORDER BY w.created_at",
+        )
+        .bind(WORKSPACE_CRM_VERSION)
+        .fetch_all(&self.pool)
+        .await?;
+        for workspace_id in &pending {
+            // Older workspaces create some standard tables on first use.
+            self.create_workspace_schema(*workspace_id).await?;
+        }
+        Ok(pending.len())
+    }
+
+    /// Apply the CRM workspace migration unless it is already recorded.
+    async fn apply_workspace_crm(&self, workspace_id: Uuid, schema: &str) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+            .bind(schema)
+            .execute(&mut *tx)
+            .await?;
+        let claimed = sqlx::query(
+            "INSERT INTO core.workspace_migrations (workspace_id, version) VALUES ($1, $2)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(workspace_id)
+        .bind(WORKSPACE_CRM_VERSION)
+        .execute(&mut *tx)
+        .await?;
+        if claimed.rows_affected() == 1 {
+            let sql = WORKSPACE_CRM_SQL.replace("{{schema}}", schema);
+            (&mut *tx).execute(sql.as_str()).await?;
+            // A workspace that built its own `lead` object keeps it.
+            let taken: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM core.object_metadata WHERE workspace_id = $1
+                    AND (name_singular = 'lead' OR name_plural = 'leads'))
+                  OR to_regclass($2) IS NOT NULL",
+            )
+            .bind(workspace_id)
+            .bind(format!("{schema}.lead"))
+            .fetch_one(&mut *tx)
+            .await?;
+            if !taken {
+                let sql = WORKSPACE_LEAD_SQL.replace("{{schema}}", schema);
+                (&mut *tx).execute(sql.as_str()).await?;
+            }
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1170,6 +1241,7 @@ impl Db {
             let ddl = ddl.replace("{{schema}}", &schema);
             sqlx::raw_sql(&ddl).execute(&self.pool).await?;
         }
+        self.apply_workspace_crm(workspace_id, &schema).await?;
 
         Ok(schema)
     }
@@ -1919,6 +1991,8 @@ impl Db {
             return Ok(Some(merged));
         }
 
+        let custom = self.custom_links(workspace_id, "person").await?;
+        let has_leads = self.has_leads(workspace_id).await?;
         let mut tx = self.pool.begin().await?;
         for source in &sources {
             let source_id = source.id;
@@ -1965,6 +2039,31 @@ impl Db {
             sqlx::query(&format!(
                 "UPDATE {schema}.opportunity SET point_of_contact_id = $1, updated_at = now()
                  WHERE point_of_contact_id = $2"
+            ))
+            .bind(target_id)
+            .bind(source_id)
+            .execute(&mut *tx)
+            .await?;
+            crm::repoint_record(&mut tx, &schema, "person", source_id, target_id).await?;
+            custom
+                .apply(&mut tx, &schema, "person", source_id, target_id)
+                .await?;
+            if has_leads {
+                sqlx::query(&format!(
+                    "UPDATE {schema}.lead SET converted_person_id = $1 WHERE converted_person_id = $2"
+                ))
+                .bind(target_id)
+                .bind(source_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            sqlx::query(&format!(
+                "UPDATE {schema}.person t SET
+                    lead_source = COALESCE(t.lead_source, s.lead_source),
+                    lifecycle_stage = COALESCE(t.lifecycle_stage, s.lifecycle_stage)
+                 FROM {schema}.person s WHERE t.id = $1 AND s.id = $2
+                  AND ((t.lead_source IS NULL AND s.lead_source IS NOT NULL)
+                    OR (t.lifecycle_stage IS NULL AND s.lifecycle_stage IS NOT NULL))"
             ))
             .bind(target_id)
             .bind(source_id)
@@ -3042,7 +3141,33 @@ impl Db {
         self.ensure_task_target_metadata(workspace_id).await?;
         self.ensure_note_target_metadata(workspace_id).await?;
         self.ensure_workspace_member_metadata(workspace_id).await?;
+        self.ensure_lead_metadata(workspace_id).await?;
         Ok(())
+    }
+
+    /// Register the built-in `lead` object where its table exists.
+    async fn ensure_lead_metadata(&self, workspace_id: Uuid) -> anyhow::Result<()> {
+        if !self.has_leads(workspace_id).await? {
+            return Ok(());
+        }
+        self.seed_standard_object(
+            workspace_id,
+            StandardObjectSeed {
+                name_singular: "lead",
+                name_plural: "leads",
+                label_singular: "Lead",
+                label_plural: "Leads",
+                icon: "IconUserSearch",
+                color: "orange",
+                shortcut: "l",
+                fields: &crm::lead::metadata_fields(),
+                view_name: "All leads",
+                view_fields: crm::lead::VIEW_FIELDS,
+                create_view: true,
+            },
+            "SELECT 1",
+        )
+        .await
     }
 
     pub async fn ensure_company_metadata(&self, workspace_id: Uuid) -> anyhow::Result<()> {
@@ -4688,6 +4813,8 @@ impl Db {
             "SELECT {VIEW_SELECT} FROM core.views
              WHERE workspace_id = $1 AND deleted_at IS NULL
                AND ($2::uuid IS NULL OR object_metadata_id = $2)
+               -- Personal views are only listed to their owner (`crm::list_saved_views`).
+               AND NOT (definition IS NOT NULL AND visibility = 'UNLISTED')
              ORDER BY position ASC, created_at ASC"
         ))
         .bind(workspace_id)
@@ -5514,7 +5641,10 @@ impl Db {
                 created_by JSONB NOT NULL DEFAULT '{{}}'::jsonb,
                 updated_by JSONB NOT NULL DEFAULT '{{}}'::jsonb,
                 search_vector TEXT
-            )"
+            );
+            CREATE OR REPLACE TRIGGER \"crm$activity_log\"
+                AFTER INSERT OR UPDATE OR DELETE ON {schema}.{table}
+                FOR EACH ROW EXECUTE FUNCTION core.log_record_activity()"
         );
         sqlx::raw_sql(&ddl).execute(&self.pool).await?;
 
@@ -5637,6 +5767,7 @@ impl Db {
                 sqlx::raw_sql(&format!("DROP TABLE IF EXISTS {schema}.{table} CASCADE"))
                     .execute(&self.pool)
                     .await?;
+                self.forget_object(workspace_id, &object_name).await?;
             }
         }
         Ok(result.rows_affected() > 0)

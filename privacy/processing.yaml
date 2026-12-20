@@ -13,20 +13,23 @@ processing_activities:
     repository: Squid-CRM
     controller: "TODO(controller): who deploys Squid-CRM"
     description: >-
-      CRM records of people and companies, with notes, tasks and activity.
+      CRM records of people, leads and companies, with notes, tasks, deals and
+      a timeline of activity (calls, meetings, emails and record changes).
+      PyOutreach's message events (sent, delivered, opened, clicked,
+      unsubscribed) are stored on the timeline of the person they concern.
       Changes are sent to PyCustomerHub as signed webhooks. Data-subject
       requests arrive from PyDSR (POST /api/dsr/tasks); erased emails and
       phones cannot be re-created, and restricted people are left out of
       audience exports. squid-crm-server retention applies the deployment's
       retention plan to export snapshots, webhook deliveries and soft-deleted
-      people (privacy/retention-targets.yaml).
+      people and leads (privacy/retention-targets.yaml).
     data_categories: [direct_identifier, contact, communications]
     data_subject_categories: [customers, prospects, business_contacts]
     purposes: [customer_service, customer_relationship_management]
     legal_basis:
       type: legitimate_interests
       assessment_reference: "TODO(controller): legitimate interests assessment"
-    sources: [users, PyReverseETL, Voxora-Studio]
+    sources: [users, PyReverseETL, PyOutreach, Voxora-Studio]
     destinations: [PyCustomerHub, Voxora-Studio]
     processors:
       - {name: "TODO(controller): hosting provider", dpa_reference: "TODO(controller)"}

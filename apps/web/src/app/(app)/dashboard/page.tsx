@@ -1,365 +1,108 @@
 "use client";
 
+import { useEffect, useState } from "react";
 import Link from "next/link";
-import { api, listKey } from "@/lib/api";
+import { crm, formatMoney, formatTotals, formatWhen, recordHref, type Money, type TimelineItem, type Total } from "@/lib/crm";
 import { useAsyncData } from "@/hooks/useAsyncData";
-import { useSession } from "@/hooks/useSession";
-import type { FindManyResponse } from "@/lib/types";
-import type { GenericRecord } from "@/lib/resources";
-import { formatCurrency, formatDate, formatFullName, humanize } from "@/lib/format";
-import { Alert, EmptyState, LoadingBlock, PageHeader, StatusBadge } from "@/components/ui";
-import { Icon } from "@/components/icons";
+import { useCrm } from "@/hooks/useCrm";
+import { BarChart } from "@/components/charts";
+import { TimelineEntry } from "@/components/timeline";
+import { Alert, Badge, Button, EmptyState, IconButton, LoadingBlock, PageHeader } from "@/components/ui";
 
-interface DashboardData {
-  people: GenericRecord[];
-  peopleCount: number;
-  companies: GenericRecord[];
-  companiesCount: number;
-  opportunities: GenericRecord[];
-  opportunitiesCount: number;
-  tasks: GenericRecord[];
-  tasksCount: number;
-  notes: GenericRecord[];
-  notesCount: number;
-  pipelineMicros: number;
-  openOpportunities: number;
+interface Dashboard {
+  openDeals: number; openTotals: Total[]; wonThisMonth: number; wonTotals: Total[]; lostThisMonth: number; overdueCloseDates: number;
+  closingThisMonth: { id: string; title: string; amount: Money | null; closeDate: string; stage: string }[];
+  openTasks: number; overdueTasks: number; dueToday: number;
+  nextTasks: { id: string; title: string; dueAt: string; priority: string | null }[];
+  people: number; companies: number; newPeople: number;
+  stages: { id: string; name: string; kind: string; count: number }[];
+  leads: null | { new: number; open: number; converted: number; statuses: Record<string, number> };
+  upcomingMeetings: TimelineItem[]; recentActivity: TimelineItem[];
 }
 
-function nameOf(record: GenericRecord): string {
-  const name = record.name;
-  if (name && typeof name === "object") {
-    return formatFullName(name as { firstName?: string; lastName?: string });
-  }
-  return String(record.name ?? record.title ?? "Untitled");
-}
+const WIDGETS: Record<string, { title: string; wide?: boolean; leads?: boolean; render: (d: Dashboard) => React.ReactNode }> = {
+  pipeline: { title: "Open pipeline", render: (d) => <Figure value={formatTotals(d.openTotals)} href="/pipelines">{d.openDeals} open deals · weighted {formatTotals(d.openTotals, "weightedMicros")}</Figure> },
+  won: { title: "Won this month", render: (d) => <Figure value={formatTotals(d.wonTotals)} href="/reports">{d.wonThisMonth} won · {d.lostThisMonth} lost</Figure> },
+  tasks: { title: "Tasks", render: (d) => <Figure value={String(d.openTasks)} href="/tasks" alert={d.overdueTasks > 0}>{d.overdueTasks} overdue · {d.dueToday} due today</Figure> },
+  leads: { title: "Leads", leads: true, render: (d) => <Figure value={String(d.leads?.open ?? 0)} href="/objects/leads">{d.leads?.new ?? 0} new and {d.leads?.converted ?? 0} converted this month</Figure> },
+  contacts: { title: "Contacts", render: (d) => <Figure value={d.people.toLocaleString()} href="/objects/people">{d.newPeople} new this month · {d.companies.toLocaleString()} companies</Figure> },
+  stages: { title: "Deals by stage", wide: true, render: (d) => d.stages.some((s) => s.count) ? <BarChart caption="Deals by stage in the default pipeline" name="Deals" format={(n) => n.toLocaleString()} bars={d.stages.map((s) => ({ label: s.name, value: s.count }))} /> : <EmptyState icon="board" title="No deals yet" action={<Link className="btn btn-primary btn-sm" href="/objects/opportunities?new=1">New opportunity</Link>} /> },
+  closing: { title: "Closing this month", wide: true, render: (d) => <List empty="No open deal is expected to close this month." items={d.closingThisMonth.map((x) => ({ id: x.id, href: recordHref("opportunity", x.id), title: x.title, detail: x.stage, end: `${formatMoney(x.amount)} · ${formatWhen(x.closeDate, false)}` }))} /> },
+  next: { title: "Next tasks", wide: true, render: (d) => <List empty="No task has a due date." items={d.nextTasks.map((t) => ({ id: t.id, href: recordHref("task", t.id), title: t.title, detail: t.priority ? t.priority.toLowerCase() : "", end: formatWhen(t.dueAt), late: new Date(t.dueAt) < new Date() }))} /> },
+  meetings: { title: "Upcoming meetings", wide: true, render: (d) => <List empty="No meetings planned." items={d.upcomingMeetings.map((m) => ({ id: m.id, href: m.targets[0] ? recordHref(m.targets[0].object, m.targets[0].id) : "/calendar", title: m.title ?? "Meeting", detail: m.targets.map((t) => t.title).filter(Boolean).join(", "), end: formatWhen(m.occurredAt) }))} /> },
+  activity: { title: "Recent activity", wide: true, render: (d) => d.recentActivity.length ? <ol className="timeline">{d.recentActivity.slice(0, 8).map((i) => <TimelineEntry key={i.id + i.kind} item={i} />)}</ol> : <EmptyState icon="pulse" title="Nothing yet" description="Create a record or import a CSV file to begin." /> },
+};
+const DEFAULT = ["pipeline", "won", "tasks", "leads", "contacts", "stages", "next", "closing", "meetings", "activity"];
+
+interface Layout { widgets: string[]; mine: boolean }
 
 export default function DashboardPage() {
-  const { session } = useSession();
+  const { config, attempt, version } = useCrm();
+  const stored = useAsyncData(() => crm.preference<Layout>("dashboard"), []);
+  const [layout, setLayout] = useState<Layout | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [dragged, setDragged] = useState<string | null>(null);
+  useEffect(() => {
+    if (!stored.loading) setLayout((l) => l ?? (Array.isArray(stored.data?.widgets) ? stored.data : { widgets: DEFAULT, mine: false }));
+  }, [stored.loading, stored.data]);
+  const mine = layout?.mine ?? false;
+  const { data, error } = useAsyncData(async () => (layout ? crm.dashboard<Dashboard>(mine) : null), [Boolean(layout), mine, version]);
+  if (error) return <Alert tone="error">{error}</Alert>;
+  if (!layout || !data) return <LoadingBlock label="Loading dashboard…" />;
 
-  const { data, error, loading, reload } = useAsyncData<DashboardData>(async () => {
-    const [people, companies, opportunities, tasks, notes] = await Promise.all([
-      api.get<FindManyResponse<GenericRecord>>("/rest/people", {
-        limit: 5,
-        order_by: "createdAt[DescNullsLast]",
-      }),
-      api.get<FindManyResponse<GenericRecord>>("/rest/companies", {
-        limit: 5,
-        order_by: "createdAt[DescNullsLast]",
-      }),
-      api.get<FindManyResponse<GenericRecord>>("/rest/opportunities", {
-        limit: 100,
-        order_by: "createdAt[DescNullsLast]",
-      }),
-      api.get<FindManyResponse<GenericRecord>>("/rest/tasks", {
-        limit: 5,
-        order_by: "createdAt[DescNullsLast]",
-      }),
-      api.get<FindManyResponse<GenericRecord>>("/rest/notes", {
-        limit: 5,
-        order_by: "createdAt[DescNullsLast]",
-      }),
-    ]);
-
-    const opportunityRows = listKey(opportunities, "opportunities");
-    let pipelineMicros = 0;
-    let openOpportunities = 0;
-    for (const opportunity of opportunityRows) {
-      const amount = opportunity.amount as { amountMicros?: number | null } | undefined;
-      if (opportunity.stage !== "CUSTOMER") {
-        openOpportunities += 1;
-        pipelineMicros += amount?.amountMicros ?? 0;
-      }
-    }
-
-    return {
-      people: listKey(people, "people"),
-      peopleCount: people.totalCount,
-      companies: listKey(companies, "companies"),
-      companiesCount: companies.totalCount,
-      opportunities: opportunityRows.slice(0, 5),
-      opportunitiesCount: opportunities.totalCount,
-      tasks: listKey(tasks, "tasks"),
-      tasksCount: tasks.totalCount,
-      notes: listKey(notes, "notes"),
-      notesCount: notes.totalCount,
-      pipelineMicros,
-      openOpportunities,
-    };
-  }, []);
-
-  if (loading) return <LoadingBlock label="Loading dashboard…" />;
-
-  if (error || !data) {
-    return (
-      <EmptyState
-        icon="dashboard"
-        title="Could not load the dashboard"
-        description={error ?? undefined}
-        action={
-          <button className="btn btn-primary" onClick={reload}>
-            Try again
-          </button>
-        }
-      />
-    );
-  }
-
-  const stats = [
-    {
-      label: "People",
-      value: data.peopleCount,
-      hint: "Contacts in this workspace",
-      href: "/objects/people",
-      accent: "#2563eb",
-      icon: "users" as const,
-    },
-    {
-      label: "Companies",
-      value: data.companiesCount,
-      hint: "Accounts and domains",
-      href: "/objects/companies",
-      accent: "#0f766e",
-      icon: "building" as const,
-    },
-    {
-      label: "Opportunities",
-      value: data.opportunitiesCount,
-      hint: `${data.openOpportunities} open`,
-      href: "/objects/opportunities",
-      accent: "#b45309",
-      icon: "target" as const,
-    },
-    {
-      label: "Open pipeline",
-      value: formatCurrency({ amountMicros: data.pipelineMicros, currencyCode: "USD" }),
-      hint: "Excludes customer-stage deals",
-      href: "/objects/opportunities",
-      accent: "#7c3aed",
-      icon: "spark" as const,
-    },
-    {
-      label: "Tasks",
-      value: data.tasksCount,
-      hint: "Work in progress",
-      href: "/objects/tasks",
-      accent: "#be123c",
-      icon: "check" as const,
-    },
-    {
-      label: "Notes",
-      value: data.notesCount,
-      hint: "Context and history",
-      href: "/objects/notes",
-      accent: "#0369a1",
-      icon: "note" as const,
-    },
-  ];
-
+  const available = Object.keys(WIDGETS).filter((k) => config.leads || !WIDGETS[k].leads);
+  const widgets = layout.widgets.filter((k) => available.includes(k));
+  const save = (next: Layout) => { setLayout(next); void attempt(() => crm.setPreference("dashboard", next)); };
+  const place = (key: string, before: number) => {
+    const rest = widgets.filter((w) => w !== key);
+    const from = widgets.indexOf(key);
+    const at = from >= 0 && from < before ? before - 1 : before;
+    save({ ...layout, widgets: [...rest.slice(0, at), key, ...rest.slice(at)] });
+  };
   return (
     <>
-      <PageHeader
-        title={`Good to see you, ${session?.user.email.split("@")[0] ?? "there"}`}
-        description={`${session?.workspace.displayName ?? "Workspace"} · signed in as ${session?.role.toLowerCase() ?? "member"}.`}
-        actions={
-          <>
-            <Link className="btn btn-secondary btn-sm" href="/search">
-              <Icon name="search" size={15} />
-              Search
-            </Link>
-            <Link className="btn btn-primary btn-sm" href="/objects/people/new">
-              <Icon name="plus" size={15} />
-              New person
-            </Link>
-          </>
-        }
-      />
-
-      {error ? <Alert tone="error">{error}</Alert> : null}
-
-      <div className="grid cols-3" style={{ marginBottom: 20 }}>
-        {stats.map((stat) => (
-          <Link
-            key={stat.label}
-            href={stat.href}
-            className="stat-card"
-            style={{ "--stat-accent": stat.accent } as React.CSSProperties}
-          >
-            <div className="split-header" style={{ justifyContent: "space-between" }}>
-              <span className="stat-label">{stat.label}</span>
-              <span style={{ color: stat.accent }}>
-                <Icon name={stat.icon} size={17} />
-              </span>
-            </div>
-            <span className="stat-value">{stat.value}</span>
-            <span className="stat-hint">{stat.hint}</span>
-          </Link>
+      <PageHeader title="Home" description={mine ? "Your deals, tasks and leads." : "The whole workspace."}
+        actions={<>
+          <div className="tabs" role="group" aria-label="Whose figures">
+            {[false, true].map((m) => <button key={String(m)} type="button" aria-pressed={mine === m} className={`tab${mine === m ? " active" : ""}`} onClick={() => save({ ...layout, mine: m })}>{m ? "Mine" : "Everyone"}</button>)}
+          </div>
+          <Button size="sm" aria-pressed={editing} onClick={() => setEditing(!editing)}>{editing ? "Done" : "Customise"}</Button>
+        </>} />
+      {editing ? (
+        <div className="card list-panel"><p className="small">Drag widgets, or use the arrows. The layout is saved for you as you go.</p>
+          <div className="chip-row">{available.filter((k) => !widgets.includes(k)).map((k) => <button key={k} type="button" className="chip" onClick={() => place(k, widgets.length)}>+ {WIDGETS[k].title}</button>)}
+            <Button size="sm" variant="ghost" onClick={() => save({ ...layout, widgets: DEFAULT })}>Restore the standard layout</Button></div></div>
+      ) : null}
+      <div className="widgets">
+        {widgets.map((key, i) => (
+          <section key={key} data-widget={key} aria-label={WIDGETS[key].title} draggable={editing} className={`card widget${WIDGETS[key].wide ? " wide" : ""}${editing ? " editing" : ""}${dragged === key ? " dragging" : ""}`}
+            onDragStart={(e) => { e.dataTransfer.setData("text/plain", key); setDragged(key); }} onDragEnd={() => setDragged(null)} onDragOver={(e) => editing && e.preventDefault()}
+            onDrop={(e) => {
+              e.preventDefault();
+              const from = e.dataTransfer.getData("text/plain");
+              if (from !== key && available.includes(from)) place(from, i);
+              setDragged(null);
+            }}>
+            <div className="widget-head"><h2>{WIDGETS[key].title}</h2>
+              {editing ? <span className="inline-actions">
+                <IconButton icon="chevron-left" label={`Move ${WIDGETS[key].title} earlier`} disabled={!i} onClick={() => place(key, i - 1)} />
+                <IconButton icon="chevron-right" label={`Move ${WIDGETS[key].title} later`} disabled={i === widgets.length - 1} onClick={() => place(key, i + 2)} />
+                <IconButton icon="close" label={`Remove ${WIDGETS[key].title}`} onClick={() => save({ ...layout, widgets: widgets.filter((w) => w !== key) })} />
+              </span> : null}</div>
+            {WIDGETS[key].render(data)}
+          </section>
         ))}
       </div>
-
-      <div className="grid cols-2">
-        <div className="card">
-          <div className="card-header">
-            <h2>Recent people</h2>
-            <Link className="btn btn-ghost btn-sm" href="/objects/people">
-              View all
-              <Icon name="chevron-right" size={14} />
-            </Link>
-          </div>
-          {data.people.length === 0 ? (
-            <EmptyState
-              icon="users"
-              title="No people yet"
-              description="Add a person to start building your workspace."
-              action={
-                <Link className="btn btn-primary" href="/objects/people/new">
-                  New person
-                </Link>
-              }
-            />
-          ) : (
-            <div className="table-wrap">
-              <table className="table">
-                <thead>
-                  <tr>
-                    <th>Name</th>
-                    <th>Email</th>
-                    <th>Added</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {data.people.map((person) => {
-                    const emails = person.emails as { primaryEmail?: string } | undefined;
-                    return (
-                      <tr key={String(person.id)}>
-                        <td>
-                          <Link className="cell-title" href={`/objects/people/${String(person.id)}`}>
-                            {nameOf(person)}
-                          </Link>
-                        </td>
-                        <td className="muted">{emails?.primaryEmail ?? "—"}</td>
-                        <td className="muted">{formatDate(String(person.createdAt))}</td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </div>
-
-        <div className="card">
-          <div className="card-header">
-            <h2>Recent opportunities</h2>
-            <Link className="btn btn-ghost btn-sm" href="/objects/opportunities">
-              View all
-              <Icon name="chevron-right" size={14} />
-            </Link>
-          </div>
-          {data.opportunities.length === 0 ? (
-            <EmptyState
-              icon="target"
-              title="No opportunities yet"
-              description="Create a deal to track pipeline."
-              action={
-                <Link className="btn btn-primary" href="/objects/opportunities/new">
-                  New opportunity
-                </Link>
-              }
-            />
-          ) : (
-            <div className="table-wrap">
-              <table className="table">
-                <thead>
-                  <tr>
-                    <th>Name</th>
-                    <th>Stage</th>
-                    <th>Amount</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {data.opportunities.map((opportunity) => (
-                    <tr key={String(opportunity.id)}>
-                      <td>
-                        <Link className="cell-title" href={`/objects/opportunities/${String(opportunity.id)}`}>
-                          {nameOf(opportunity)}
-                        </Link>
-                      </td>
-                      <td>
-                        <StatusBadge value={String(opportunity.stage)} />
-                      </td>
-                      <td>{formatCurrency(opportunity.amount as never)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </div>
-      </div>
-
-      <div className="grid cols-2" style={{ marginTop: 20 }}>
-        <div className="card">
-          <div className="card-header">
-            <h2>Open tasks</h2>
-            <Link className="btn btn-ghost btn-sm" href="/objects/tasks">
-              View all
-              <Icon name="chevron-right" size={14} />
-            </Link>
-          </div>
-          {data.tasks.length === 0 ? (
-            <EmptyState icon="check" title="No tasks" description="Tasks you create appear here." />
-          ) : (
-            <div className="table-wrap">
-              <table className="table">
-                <tbody>
-                  {data.tasks.map((task) => (
-                    <tr key={String(task.id)}>
-                      <td>
-                        <Link className="cell-title" href={`/objects/tasks/${String(task.id)}`}>
-                          {String(task.title ?? "Untitled task")}
-                        </Link>
-                      </td>
-                      <td style={{ textAlign: "right" }}>
-                        <StatusBadge value={String(task.status ?? "TODO")} />
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </div>
-
-        <div className="card">
-          <div className="card-header">
-            <h2>Recent notes</h2>
-            <Link className="btn btn-ghost btn-sm" href="/objects/notes">
-              View all
-              <Icon name="chevron-right" size={14} />
-            </Link>
-          </div>
-          {data.notes.length === 0 ? (
-            <EmptyState icon="note" title="No notes" description="Notes keep context close to the record." />
-          ) : (
-            <div className="table-wrap">
-              <table className="table">
-                <tbody>
-                  {data.notes.map((note) => (
-                    <tr key={String(note.id)}>
-                      <td>
-                        <Link className="cell-title" href={`/objects/notes/${String(note.id)}`}>
-                          {String(note.title ?? "Untitled note")}
-                        </Link>
-                        <div className="cell-sub">{humanize(String(note.id).slice(0, 8))}</div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </div>
-      </div>
+      {!widgets.length ? <EmptyState icon="dashboard" title="No widgets" action={<Button onClick={() => save({ ...layout, widgets: DEFAULT })}>Restore the standard layout</Button>} /> : null}
     </>
   );
+}
+
+function Figure({ value, href, alert, children }: { value: string; href: string; alert?: boolean; children: React.ReactNode }) {
+  return <Link href={href} className="figure" draggable={false}><span className="stat-value">{value}</span><span className={alert ? "overdue small" : "muted small"}>{children}</span></Link>;
+}
+
+function List({ items, empty }: { items: { id: string; href: string; title: string; detail?: string; end: string; late?: boolean }[]; empty: string }) {
+  if (!items.length) return <p className="muted small widget-empty">{empty}</p>;
+  return <ul className="task-list compact">{items.map((i) => <li key={i.id}><Link className="cell-title" href={i.href} draggable={false}>{i.title}</Link>{i.detail ? <Badge>{i.detail}</Badge> : null}<span className="spacer" /><span className={`small ${i.late ? "overdue" : "muted"}`}>{i.end}</span></li>)}</ul>;
 }

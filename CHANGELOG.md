@@ -5,6 +5,32 @@ on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Leads: an object of their own, with matching against existing records and
+  conversion into a person, a company and a deal.
+- Pipelines: several, with configurable stages, probabilities and fields a stage
+  requires; a board with drag and drop; stage history; weighted forecast.
+- A timeline on every record: notes, calls, meetings, emails, tasks, record
+  changes and who made them.
+- PyOutreach messages, opens, clicks and unsubscribes on the contact's timeline
+  and as filters (`docs/pyoutreach-activity.md`).
+- Lists with nested filters across relations, saved personal and shared views,
+  grouping, column choice, inline and bulk edits, and CSV with custom fields.
+- Home with widgets each member arranges, tasks, calendar, reports, data quality
+  with duplicate merging, and a page for audiences.
+- `/rest/crm` (`docs/crm-api.md`), also in `/openapi.json`.
+- Webhook events `lead.*` and `activity.*`, sent only to hooks that name them.
+- Dark theme, a phone layout, and browser tests (`npm run test:e2e`).
+
+### Changed
+
+- The web client's navigation, lists and record pages are new. `/rest/{object}`
+  and `/graphql` are unchanged.
+- Data-subject requests and retention cover leads and timelines.
+- GraphQL `mergePeople` needs the update and archive capabilities (a dry run
+  needs read), and announces the changed people to webhooks.
+
 ## [0.4.0] - 2026-12-14
 
 ### Security

@@ -24,6 +24,13 @@ async fn main() -> anyhow::Result<()> {
     db.migrate()
         .await
         .context("failed to apply core migrations")?;
+    let migrated = db
+        .migrate_workspaces()
+        .await
+        .context("failed to migrate workspaces")?;
+    if migrated > 0 {
+        tracing::info!(workspaces = migrated, "workspace schemas migrated");
+    }
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {

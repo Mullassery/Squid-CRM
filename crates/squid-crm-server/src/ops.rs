@@ -458,6 +458,8 @@ pub async fn restore(
     // finish on fresh connections.
     let db = Db::connect(database_url, 2).await?;
     db.migrate().await?;
+    // The backup may come from an older release.
+    db.migrate_workspaces().await?;
     let pool = &db.pool;
     ensure_tables(pool).await?;
     let replay = db.replay_erasures(&tombstones).await?;

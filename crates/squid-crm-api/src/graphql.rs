@@ -2174,7 +2174,7 @@ async fn require_data_capability<'a>(
     }
 }
 
-async fn has_permission(
+pub(crate) async fn has_permission(
     state: &AppState,
     auth: &AuthContext,
     flag: &str,
@@ -6655,7 +6655,14 @@ impl MutationRoot {
         conflict_priority_index: i32,
         dry_run: Option<bool>,
     ) -> async_graphql::Result<Person> {
-        let auth = require_auth(ctx)?;
+        let dry_run = dry_run.unwrap_or(false);
+        let auth = if dry_run {
+            require_data_capability(ctx, DataCapability::Read).await?
+        } else {
+            // The others are archived.
+            require_data_capability(ctx, DataCapability::SoftDelete).await?;
+            require_data_capability(ctx, DataCapability::Update).await?
+        };
         let Ok(conflict_priority_index) = usize::try_from(conflict_priority_index) else {
             return Err(gql_err(AppError::BadRequest(
                 "conflictPriorityIndex is out of range".to_string(),
@@ -6666,17 +6673,17 @@ impl MutationRoot {
                 "conflictPriorityIndex is out of range".to_string(),
             )));
         }
-        state(ctx)
+        let person = state(ctx)
             .db
-            .merge_people(
-                auth.workspace_id,
-                &ids,
-                conflict_priority_index,
-                dry_run.unwrap_or(false),
-            )
+            .merge_people(auth.workspace_id, &ids, conflict_priority_index, dry_run)
             .await
             .map_err(|e| gql_err(AppError::Internal(e)))?
-            .ok_or_else(|| gql_err(AppError::NotFound("Person not found".to_string())))
+            .ok_or_else(|| gql_err(AppError::NotFound("Person not found".to_string())))?;
+        if !dry_run {
+            crate::crm::announce_merge(state(ctx), auth.workspace_id, "person", person.id, &ids)
+                .await;
+        }
+        Ok(person)
     }
 
     async fn create_person(

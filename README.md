@@ -91,6 +91,9 @@ TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/squid_crm_test \
 cd apps/web
 npm install
 npm run check
+
+# Browser tests (see docs/frontend.md)
+npm run test:e2e
 ```
 
 ### Checks
@@ -106,7 +109,10 @@ cd apps/web && npm run check
 | Area | Implemented |
 | --- | --- |
 | **Auth** | Signup/signin/signout, Argon2id, HS256 access + login JWTs, opaque rotating refresh tokens, hashed session cookies, bearer auth, API-key lifecycle |
-| **Web client** | Dashboard, global search, standard and custom record CRUD, archive/restore, CSV import/export, files, plus settings for members, roles, API keys, webhooks, data model, views and jobs |
+| **Sales** | Leads with conversion, configurable pipelines with a drag-and-drop board, stage history, weighted forecast, reports |
+| **Engagement** | Timeline on every record, tasks, calendar, logged calls, meetings and emails, PyOutreach messages with opens and clicks |
+| **Data quality** | Checks, duplicate detection and merging, CSV import with a dry run |
+| **Web client** | Home with movable widgets, global search, list views with nested filters, record pages, light and dark theme, phone layout, plus settings for members, roles, API keys, webhooks, data model, views and jobs |
 | **Data API** | `/graphql` and `/rest` accept API keys or the `squid-crm-session` cookie |
 | **Tenancy** | Schema per workspace, validated schema identifiers, membership re-check on every request |
 | **Objects** | People, companies, opportunities, tasks, notes, task/note targets and workspace members with CRUD, batch, soft-delete/restore, merge and null-clearing updates |
@@ -130,8 +136,11 @@ framework dependency. The main surfaces are:
 
 | Area | Routes |
 | --- | --- |
-| Dashboard & search | `/dashboard`, `/search` |
-| Standard records | `/objects/{people,companies,opportunities,tasks,notes,taskTargets,noteTargets}` |
+| Home & search | `/dashboard`, `/search` |
+| Sales | `/pipelines`, `/forecast`, `/objects/leads` |
+| Engagement | `/activities`, `/tasks`, `/calendar`, `/communications` |
+| Insight | `/reports`, `/data-quality`, `/audiences` |
+| Standard records | `/objects/{leads,people,companies,opportunities,tasks,notes,taskTargets,noteTargets}` |
 | Custom records | `/custom/[object]` |
 | Files | `/files` |
 | Settings | `/settings`, members, roles, API keys, webhooks, data model, views, custom objects, jobs, GraphQL console and profile |
@@ -195,7 +204,8 @@ and the ADRs in [`docs/adr/`](./docs/adr).
   supported HTTP surface (generic request/response bodies).
 
 See [`docs/api.md`](./docs/api.md) for request/response shapes and the full
-operation list.
+operation list, and [`docs/crm-api.md`](./docs/crm-api.md) for the lists, timelines,
+pipelines, leads and reports under `/rest/crm`.
 
 ## Audiences
 
@@ -228,7 +238,7 @@ Squid-CRM carries out its part of GDPR data-subject requests sent by [PyDSR](htt
 
 | Request | What Squid-CRM does |
 |---|---|
-| `access`, `portability` | Returns the subject's data as JSON: the person, notes and tasks about them, opportunities where they are the point of contact, and restrictions. |
+| `access`, `portability` | Returns the subject's data as JSON: the person, leads, their timeline, notes and tasks about them, opportunities where they are the point of contact, and restrictions. |
 | `rectification` | Sets `name_first`, `name_last`, `primary_email`, `job_title` or `avatar_url`. Any other key fails without changing anything. |
 | `erasure` | Hard-deletes the subject's data in one transaction. Covers the person, notes and tasks about only them, links from notes and tasks about others, the point-of-contact reference, webhook deliveries, cached idempotent responses and audience export snapshots that mention them. Then records hashes of their emails and phone numbers in `core.erased_subjects`. |
 | `restriction`, `objection` | Records an Art. 18 restriction (`all`) or an Art. 21 objection (`direct_marketing` by default) in `core.processing_restrictions`. Audience exports leave these people out (see [Audiences](#audiences)). |
@@ -258,7 +268,7 @@ pyprivacycore retention-plan privacy/retention-targets.yaml --retention retentio
 |---|---|
 | `audience_exports` | Export snapshots, by `created_at` |
 | `webhook_deliveries` | Delivery log rows with their request bodies, by `created_at`. Pending deliveries are kept |
-| `deleted_people` | People soft-deleted before the cutoff, by `deleted_at`. Hard-deleted with the notes and tasks only about them, as erasure does, but no hashes are kept |
+| `deleted_people` | People and leads soft-deleted before the cutoff, by `deleted_at`. Hard-deleted with the notes and tasks only about them, as erasure does, but no hashes are kept |
 
 - **Gaps.** A `REVIEW` item (no matching rule) changes nothing.
 - **Evidence.** Each applied item is logged in `core.retention_runs` with target, action, rule, cutoff and row count.
@@ -327,15 +337,14 @@ objects, search, files, webhooks and jobs) plus the first-party web client. Stil
 open:
 
 - [ ] Metadata-generated GraphQL types/routes for custom objects
-- [ ] OpenAPI document emission
 - [ ] Remaining REST/GraphQL routes and relation-filter/order coverage
 - [ ] Workflow engine, cron scheduling and distributed job workers
 - [ ] OAuth, 2FA, app tokens and shared rate limiting
 - [ ] Live-provider verification for S3 storage
-- [ ] Email, calendar, timeline and third-party integrations
+- [ ] Mailbox and calendar connections
 - [ ] Threat model review, fuzz/property tests, benchmarks, SBOM and release docs
 
-The working checklist is
+The plan is in [`docs/ROADMAP.md`](./docs/ROADMAP.md); the working checklist is
 [`docs/internal/TODO.md`](./docs/internal/TODO.md).
 
 ## Contributing

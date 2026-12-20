@@ -10,6 +10,130 @@
 use axum::Json;
 use serde_json::{json, Map, Value};
 
+/// The CRM workspace routes: path, method, tag and summary.
+const CRM: &[(&str, &str, &str, &str)] = &[
+    ("config", "get", "read", "What the caller may do"),
+    ("records/{object}", "post", "write", "Create a record"),
+    (
+        "records/{object}/{id}",
+        "get",
+        "read",
+        "Fetch one record with labels",
+    ),
+    ("records/{object}/{id}", "patch", "write", "Update a record"),
+    (
+        "records/{object}/{id}",
+        "delete",
+        "write",
+        "Archive or delete a record",
+    ),
+    (
+        "records/{object}/{id}/restore",
+        "post",
+        "write",
+        "Restore a record",
+    ),
+    (
+        "records/{object}/{id}/timeline",
+        "get",
+        "read",
+        "Timeline of a record",
+    ),
+    (
+        "records/{object}/{id}/associations",
+        "get",
+        "read",
+        "Related records",
+    ),
+    ("fields/{object}", "get", "read", "Field catalogue"),
+    (
+        "query/{object}",
+        "post",
+        "read",
+        "Filter, sort, group and page records",
+    ),
+    ("bulk/{object}", "post", "write", "Change several records"),
+    ("export/{object}", "post", "read", "Export records as CSV"),
+    (
+        "import/{object}",
+        "post",
+        "write",
+        "Import records from CSV",
+    ),
+    ("activities", "get", "read", "Workspace timeline"),
+    ("activities", "post", "write", "Log an activity"),
+    ("activities/{id}", "patch", "write", "Update an activity"),
+    ("activities/{id}", "delete", "write", "Delete an activity"),
+    ("associations", "post", "write", "Relate two records"),
+    ("associations/{id}", "delete", "write", "Remove a relation"),
+    ("pipelines", "get", "read", "Pipelines with their stages"),
+    ("pipelines", "post", "write", "Create a pipeline"),
+    ("pipelines/{id}", "patch", "write", "Update a pipeline"),
+    ("pipelines/{id}", "delete", "write", "Delete a pipeline"),
+    ("pipelines/{id}/board", "get", "read", "Deals by stage"),
+    ("pipelines/{id}/stages", "post", "write", "Add a stage"),
+    ("stages/{id}", "patch", "write", "Update a stage"),
+    ("stages/{id}", "delete", "write", "Delete a stage"),
+    (
+        "opportunities/{id}/move",
+        "post",
+        "write",
+        "Move a deal to a stage",
+    ),
+    (
+        "opportunities/{id}/history",
+        "get",
+        "read",
+        "Stage history of a deal",
+    ),
+    (
+        "leads/{id}/matches",
+        "get",
+        "read",
+        "Records a lead may already be",
+    ),
+    ("leads/{id}/convert", "post", "write", "Convert a lead"),
+    ("views/{object}", "get", "read", "Saved list views"),
+    ("views/{object}", "post", "write", "Save a list view"),
+    ("saved-views/{id}", "patch", "write", "Update a list view"),
+    ("saved-views/{id}", "delete", "write", "Delete a list view"),
+    (
+        "preferences/{key}",
+        "get",
+        "read",
+        "A preference of the caller",
+    ),
+    ("preferences/{key}", "put", "write", "Store a preference"),
+    ("dashboard", "get", "read", "Dashboard figures"),
+    ("reports/{name}", "get", "read", "A sales report"),
+    ("data-quality", "get", "read", "Data quality checks"),
+    ("duplicates/{object}", "get", "read", "Likely duplicates"),
+    (
+        "duplicates/{object}/dismiss",
+        "post",
+        "write",
+        "Mark two records as different",
+    ),
+    (
+        "duplicates/{object}/merge",
+        "post",
+        "write",
+        "Merge records",
+    ),
+    (
+        "ingest/pyoutreach/messages",
+        "post",
+        "write",
+        "Take message events from PyOutreach",
+    ),
+    (
+        "ingest/pyoutreach/people",
+        "post",
+        "write",
+        "Learn which person a profile is",
+    ),
+];
+
 const RESOURCES: &[&str] = &[
     "people",
     "companies",
@@ -105,6 +229,16 @@ fn all_paths() -> Value {
             json!({"get": operation(&format!("group_{resource}"), "read", "Group records", false)}),
         );
     }
+    for (path, method, tag, summary) in CRM {
+        let id = format!(
+            "crm_{method}_{}",
+            path.replace(['/', '-'], "_").replace(['{', '}'], "")
+        );
+        let body = matches!(*method, "post" | "patch" | "put");
+        paths
+            .entry(format!("/rest/crm/{path}"))
+            .or_insert_with(|| json!({}))[*method] = operation(&id, tag, summary, body);
+    }
     paths.insert(
         "/auth/signup".into(),
         json!({"post": operation("signup", "auth", "Create account and workspace", true)}),
@@ -192,6 +326,20 @@ mod tests {
             assert!(paths.contains_key(&format!("/rest/{resource}/{{id}}")));
             assert!(paths.contains_key(&format!("/rest/{resource}/groupBy")));
         }
+        // Every workspace route is described, and nothing that does not exist.
+        let router = include_str!("crm.rs");
+        let mut served: Vec<&str> = router
+            .split('"')
+            .filter(|s| s.starts_with("/rest/crm/") && !s.contains(' '))
+            .collect();
+        served.sort_unstable();
+        served.dedup();
+        let described: Vec<&str> = paths
+            .keys()
+            .filter(|p| p.starts_with("/rest/crm/"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(described, served);
         assert!(paths.contains_key("/graphql"));
         assert!(paths.contains_key("/openapi.json"));
     }

@@ -1,7 +1,7 @@
 "use client";
 
 import type { ButtonHTMLAttributes, ReactNode } from "react";
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { Icon, type IconName } from "./icons";
 import { initials } from "@/lib/format";
 
@@ -213,6 +213,57 @@ export function Avatar({
   return <span className={cn("avatar", size)}>{initials(name)}</span>;
 }
 
+/** Escape closes, focus moves in, stays in, and goes back afterwards. */
+function useDialog(open: boolean, onClose: () => void) {
+  const box = useRef<HTMLDivElement>(null);
+  const close = useRef(onClose);
+  useEffect(() => {
+    close.current = onClose;
+  }, [onClose]);
+  useEffect(() => {
+    if (!open) return;
+    const before = document.activeElement as HTMLElement | null;
+    const focusable = () =>
+      [...(box.current?.querySelectorAll<HTMLElement>("a[href],button:not(:disabled),input:not(:disabled),select:not(:disabled),textarea:not(:disabled)") ?? [])];
+    if (!box.current?.contains(document.activeElement)) box.current?.focus();
+    const onKey = (event: KeyboardEvent) => {
+      // Only the dialog on top reacts.
+      const dialogs = document.querySelectorAll("[data-dialog]");
+      if (dialogs[dialogs.length - 1] !== box.current) return;
+      if (event.key === "Escape") close.current();
+      if (event.key !== "Tab") return;
+      const items = focusable();
+      const edge = event.shiftKey ? items[0] : items[items.length - 1];
+      if (document.activeElement === edge || !box.current?.contains(document.activeElement) || (event.shiftKey && document.activeElement === box.current)) {
+        event.preventDefault();
+        (event.shiftKey ? items[items.length - 1] : items[0])?.focus();
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      before?.focus?.();
+    };
+  }, [open]);
+  return box;
+}
+
+/** A panel at the side, next to what it is about. */
+export function Drawer({ title, actions, onClose, children }: { title: string; actions?: ReactNode; onClose: () => void; children: ReactNode }) {
+  const box = useDialog(true, onClose);
+  return (
+    <div className="drawer-backdrop" role="presentation" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div className="drawer" role="dialog" aria-modal="true" aria-label={title} data-dialog tabIndex={-1} ref={box}>
+        <div className="modal-header">
+          <h2>{title}</h2>
+          <div className="inline-actions">{actions}<IconButton icon="close" label="Close" onClick={onClose} /></div>
+        </div>
+        <div className="modal-body stack">{children}</div>
+      </div>
+    </div>
+  );
+}
+
 export function Modal({
   title,
   description,
@@ -230,14 +281,7 @@ export function Modal({
   footer?: ReactNode;
   wide?: boolean;
 }) {
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+  const box = useDialog(open, onClose);
 
   if (!open) return null;
 
@@ -249,7 +293,7 @@ export function Modal({
         if (event.target === event.currentTarget) onClose();
       }}
     >
-      <div className={cn("modal", wide && "wide")} role="dialog" aria-modal="true" aria-label={title}>
+      <div className={cn("modal", wide && "wide")} role="dialog" aria-modal="true" aria-label={title} data-dialog tabIndex={-1} ref={box}>
         <div className="modal-header">
           <div>
             <h2>{title}</h2>
@@ -306,7 +350,7 @@ export function ConfirmDialog({
       }
     >
       <Alert tone={danger ? "error" : "warning"}>
-        This action cannot be undone from the web client.
+        {danger ? "This cannot be undone." : "You can undo this later."}
       </Alert>
     </Modal>
   );

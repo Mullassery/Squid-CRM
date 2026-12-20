@@ -2,6 +2,7 @@
 //! (`/auth`) and health (`/healthz`), the Squid-CRM API prefixes.
 
 pub mod auth;
+pub mod crm;
 pub mod current_user;
 pub mod dsr;
 pub mod filtering;
@@ -373,6 +374,7 @@ pub fn app(state: AppState) -> Router {
             "/metadata",
             post(graphql::graphql_handler).get(graphql::graphql_playground),
         )
+        .merge(crm::routes())
         // Custom objects (/rest/<object>[/...]) are served by the fallback.
         // It must be registered before the layers below; axum only wraps
         // routes and fallbacks that already exist when `.layer` is called, so
@@ -383,12 +385,25 @@ pub fn app(state: AppState) -> Router {
             state.clone(),
             idempotency_guard,
         ))
+        .layer(middleware::from_fn(attribute_changes))
         .layer(middleware::from_fn_with_state(state.clone(), csrf_guard))
         .layer(RequestBodyLimitLayer::new(2 * 1024 * 1024))
         .layer(TraceLayer::new_for_http())
         .layer(cors)
         .layer(middleware::from_fn(correlation_id))
         .with_state(state)
+}
+
+/// Let the database attribute a request's changes to whoever it turns out to
+/// be from (see `squid_crm_db::actor`).
+async fn attribute_changes(request: Request, next: Next) -> Response {
+    if matches!(
+        *request.method(),
+        Method::GET | Method::HEAD | Method::OPTIONS
+    ) {
+        return next.run(request).await;
+    }
+    squid_crm_db::actor::scope(next.run(request)).await
 }
 
 /// Propagate a caller-supplied request/correlation id, or generate one. The
@@ -611,6 +626,16 @@ async fn csrf_guard(State(state): State<AppState>, request: Request, next: Next)
 /// accepted where `allow_user_access` is true (the `/metadata` API); data APIs
 /// require an API key or the session cookie.
 pub async fn resolve_auth_with_policy(
+    state: &AppState,
+    headers: &HeaderMap,
+    allow_user_access: bool,
+) -> Option<AuthContext> {
+    let auth = find_auth(state, headers, allow_user_access).await?;
+    squid_crm_db::actor::set(auth.user_id, auth.api_key_id);
+    Some(auth)
+}
+
+async fn find_auth(
     state: &AppState,
     headers: &HeaderMap,
     allow_user_access: bool,

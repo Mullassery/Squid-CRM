@@ -9,6 +9,7 @@ const items = [
   { href: "/settings/roles", label: "Roles & permissions" },
   { href: "/settings/api-keys", label: "API keys" },
   { href: "/settings/webhooks", label: "Webhooks" },
+  { href: "/settings/pipelines", label: "Pipelines" },
   { href: "/settings/metadata", label: "Data model" },
   { href: "/settings/views", label: "Views" },
   { href: "/settings/data", label: "Custom objects" },
