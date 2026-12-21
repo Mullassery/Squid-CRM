@@ -9,6 +9,7 @@ pub mod filtering;
 pub mod graphql;
 pub mod group_by;
 pub mod openapi;
+pub(crate) mod outbound;
 pub mod rate_limit;
 pub mod rest;
 pub mod s3;

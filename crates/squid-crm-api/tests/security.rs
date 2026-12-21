@@ -383,3 +383,55 @@ async fn rest_filter_grammar_rejects_injected_fields() {
     .await;
     assert_eq!(bad.status, StatusCode::BAD_REQUEST, "body: {}", bad.body);
 }
+
+#[tokio::test]
+async fn a_webhook_to_a_private_address_is_refused_when_sent() {
+    let app = test_app().await;
+    let (token, _workspace) = signup(&app, &unique_email("webhook-private")).await;
+    let created = send(
+        &app,
+        authorized(
+            "POST",
+            "/metadata",
+            &token,
+            Some(json!({
+                "query": "mutation($input: CreateWebhookInput!) { createWebhook(input: $input) { id } }",
+                "variables": {"input": {"targetUrl": "http://169.254.169.254/latest/meta-data", "operations": ["person.created"]}}
+            })),
+        ),
+    )
+    .await;
+    let hook = created.body["data"]["createWebhook"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let person = send(
+        &app,
+        authorized(
+            "POST",
+            "/rest/people",
+            &token,
+            Some(person_body("Meta", "Data", "meta-data@example.com")),
+        ),
+    )
+    .await;
+    assert!(person.status.is_success(), "{}", person.body);
+    let pool = sqlx::PgPool::connect(&database_url()).await.unwrap();
+    let mut row: Option<(String, Option<String>)> = None;
+    for _ in 0..40 {
+        row = sqlx::query_as(
+            "SELECT state, last_error FROM core.webhook_deliveries WHERE webhook_id = $1::uuid",
+        )
+        .bind(&hook)
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        if matches!(&row, Some((s, _)) if s != "pending") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let (state, error) = row.expect("a delivery was recorded");
+    assert_eq!(state, "failed");
+    assert!(error.unwrap_or_default().contains("not allowed"));
+}

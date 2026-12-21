@@ -2692,12 +2692,31 @@ impl Db {
         .await?)
     }
 
+    /// How long a claimed job may stay `running` before it is treated as
+    /// abandoned (its worker crashed or was stopped) and claimed again.
+    pub const JOB_LEASE_SECS: i64 = 600;
+
     pub async fn claim_due_jobs(&self, limit: i64) -> anyhow::Result<Vec<JobRecord>> {
+        // A job claimed by a worker that died used to stay `running` for
+        // ever. Claiming sets updated_at, so that is the lease start: past
+        // the lease the job is claimed again, or failed if it has no
+        // attempts left.
+        sqlx::query(
+            "UPDATE core.jobs SET state = 'failed',
+                    last_error = 'the worker stopped while running it, and no attempts are left',
+                    updated_at = now(), completed_at = now()
+             WHERE state = 'running' AND attempts >= max_attempts
+               AND updated_at < now() - make_interval(secs => $1)",
+        )
+        .bind(Self::JOB_LEASE_SECS as f64)
+        .execute(&self.pool)
+        .await?;
         let rows = sqlx::query(
             "UPDATE core.jobs SET state = 'running', attempts = attempts + 1, updated_at = now()
              WHERE id IN (
                  SELECT id FROM core.jobs
-                 WHERE state = 'pending' AND run_at <= now()
+                 WHERE (state = 'pending' AND run_at <= now())
+                    OR (state = 'running' AND updated_at < now() - make_interval(secs => $2))
                  ORDER BY run_at ASC
                  FOR UPDATE SKIP LOCKED
                  LIMIT $1
@@ -2706,6 +2725,7 @@ impl Db {
                        run_at, last_error, created_at, updated_at, completed_at",
         )
         .bind(limit.clamp(1, 100))
+        .bind(Self::JOB_LEASE_SECS as f64)
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.iter().map(row_to_job).collect())

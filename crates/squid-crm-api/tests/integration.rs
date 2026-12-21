@@ -8833,3 +8833,61 @@ async fn restore_replay_erases_people_erased_after_the_backup() {
     .await;
     assert_ne!(again.status, StatusCode::CREATED);
 }
+
+#[tokio::test]
+async fn jobs_abandoned_while_running_are_reclaimed_or_failed() {
+    let db = Db::connect(&database_url(), 2)
+        .await
+        .expect("connect test db");
+    let pool = sqlx::PgPool::connect(&database_url()).await.unwrap();
+    // Leftovers of an earlier run of this test would sort first.
+    sqlx::query("DELETE FROM core.jobs WHERE payload->>'test' = 'abandoned-job'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut ids = Vec::new();
+    for (attempts, max) in [(1, 3), (3, 3)] {
+        let id = db
+            .enqueue_job(
+                None,
+                "maintenance.prune",
+                &json!({"test": "abandoned-job"}),
+                chrono::Utc::now(),
+                max,
+            )
+            .await
+            .unwrap();
+        // As if a worker claimed it an hour ago and then died. The old run
+        // time puts these first, so other tests' jobs are not claimed.
+        sqlx::query(
+            "UPDATE core.jobs SET state = 'running', attempts = $2, run_at = '2000-01-01',
+                    updated_at = now() - interval '1 hour' WHERE id = $1",
+        )
+        .bind(id)
+        .bind(attempts)
+        .execute(&pool)
+        .await
+        .unwrap();
+        ids.push(id);
+    }
+    let claimed = db.claim_due_jobs(1).await.unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(
+        claimed[0].id, ids[0],
+        "the abandoned job with attempts left is claimed again"
+    );
+    assert_eq!(claimed[0].attempts, 2);
+    let state: String = sqlx::query_scalar("SELECT state FROM core.jobs WHERE id = $1")
+        .bind(ids[1])
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        state, "failed",
+        "an abandoned job with no attempts left is failed"
+    );
+    sqlx::query("DELETE FROM core.jobs WHERE payload->>'test' = 'abandoned-job'")
+        .execute(&pool)
+        .await
+        .unwrap();
+}
