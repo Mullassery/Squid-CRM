@@ -6,12 +6,23 @@
 
 Axum · PostgreSQL · GraphQL · REST · multi-tenant · metadata-driven · Next.js
 
-[![CI](../Squid-CRM/actions/workflows/ci.yml/badge.svg)](../Squid-CRM/actions/workflows/ci.yml)
-[![License](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](./LICENSE)
+<!-- badges:start -->
+[![PyPI Version](https://img.shields.io/pypi/v/squid-crm?logo=pypi&logoColor=white)](https://pypi.org/project/squid-crm/)
+[![PyPI Downloads](https://img.shields.io/pypi/dm/squid-crm?label=downloads%2Fmonth&logo=pypi&logoColor=white)](https://pypistats.org/packages/squid-crm)
+[![Python Versions](https://img.shields.io/badge/python-3.9%2B-blue?logo=python&logoColor=white)](https://pypi.org/project/squid-crm/)
+[![License](https://img.shields.io/badge/license-AGPL--3.0-blue)](https://github.com/Mullassery/Squid-CRM/blob/main/LICENSE)
+
+[![CI](https://github.com/Mullassery/Squid-CRM/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Mullassery/Squid-CRM/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org/)
 [![Next.js](https://img.shields.io/badge/Next.js-16-black.svg)](https://nextjs.org/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-336791.svg)](https://www.postgresql.org/)
 [![Status](https://img.shields.io/badge/status-alpha-orange.svg)](#status-and-roadmap)
+
+[![GitHub Stars](https://img.shields.io/github/stars/Mullassery/Squid-CRM?style=social)](https://github.com/Mullassery/Squid-CRM/stargazers)
+[![GitHub Forks](https://img.shields.io/github/forks/Mullassery/Squid-CRM?style=social)](https://github.com/Mullassery/Squid-CRM/forks)
+[![Last Commit](https://img.shields.io/github/last-commit/Mullassery/Squid-CRM)](https://github.com/Mullassery/Squid-CRM/commits/main)
+[![Open Issues](https://img.shields.io/github/issues/Mullassery/Squid-CRM)](https://github.com/Mullassery/Squid-CRM/issues)
+<!-- badges:end -->
 
 [Quick start](#quick-start) · [Features](#features) · [Architecture](#architecture) · [API](#api) · [Security](#security) · [Contributing](#contributing)
 
