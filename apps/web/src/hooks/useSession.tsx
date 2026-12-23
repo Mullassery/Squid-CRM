@@ -2,7 +2,7 @@
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
-import { authApi, formatApiError } from "@/lib/api";
+import { ApiError, authApi, formatApiError } from "@/lib/api";
 import type { Session } from "@/lib/types";
 
 interface SessionContextValue {
@@ -11,6 +11,7 @@ interface SessionContextValue {
   error: string | null;
   signIn: (email: string, password: string) => Promise<void>;
   signUp: (email: string, password: string, workspaceName: string) => Promise<void>;
+  joinWorkspace: (token: string, password: string) => Promise<void>;
   signOut: () => Promise<void>;
   refresh: () => Promise<void>;
 }
@@ -29,8 +30,16 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       const next = await authApi.me();
       setSession(next);
       setError(null);
-    } catch {
+    } catch (cause) {
       setSession(null);
+      if (cause instanceof ApiError && [401, 403].includes(cause.status)) {
+        // Revoked or expired; the API answers 403 without a session. The cookie has to go too: while it is there,
+        // the proxy sends the sign-in page back here.
+        await authApi.signout().catch(() => undefined);
+        setError(null);
+      } else {
+        setError(formatApiError(cause));
+      }
     } finally {
       setLoading(false);
     }
@@ -74,6 +83,19 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
     [router],
   );
 
+  const joinWorkspace = useCallback(
+    async (token: string, password: string) => {
+      try {
+        await authApi.acceptInvitation(token, password);
+        setSession(await authApi.me());
+        router.replace("/dashboard");
+      } catch (cause) {
+        throw new Error(formatApiError(cause));
+      }
+    },
+    [router],
+  );
+
   const signOut = useCallback(async () => {
     try {
       await authApi.signout();
@@ -84,8 +106,8 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
   }, [router]);
 
   const value = useMemo(
-    () => ({ session, loading, error, signIn, signUp, signOut, refresh }),
-    [session, loading, error, signIn, signUp, signOut, refresh],
+    () => ({ session, loading, error, signIn, signUp, joinWorkspace, signOut, refresh }),
+    [session, loading, error, signIn, signUp, joinWorkspace, signOut, refresh],
   );
 
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>;

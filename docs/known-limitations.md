@@ -26,10 +26,9 @@ The working checklist is `docs/internal/TODO.md`.
 | Audit / event logs | Not implemented. Webhook delivery log exists; no general event-logs module. | Not started |
 | Billing | `@license Enterprise` — excluded. | Excluded (licence) |
 | Admin panel | Largely `@license Enterprise` — excluded. | Excluded (licence) |
-| Workspace invitations | Not implemented. | Partial |
+| Invitation mail | Inviting returns a link to pass on; the server sends no mail. Removing a member leaves their records assigned to them, and API keys they know working until revoked. | Partial |
 | Several workspaces per user | A user resolves to one workspace, so the client has no switcher. | Not started |
 | Leads in GraphQL | Leads are served by `/rest/crm` only; not by `/graphql` or `/rest/leads`. | Not started |
-| Stage-required fields on older routes | `/rest/opportunities` and GraphQL can set `stage` without the required fields; `/rest/crm` enforces them. | Known limitation |
 | Fixed CSV columns on older routes | `/rest/{object}/export` and `/import` cover a fixed set of columns; `/rest/crm/export` and `/import` cover all fields. | Known limitation |
 | Audience rules | Defined on name, email, job title and company; not yet on the fields list views can filter by. | Partial |
 | Workspace activation lifecycle | `PENDING_CREATION` / `activateWorkspace` / `signUpInNewWorkspace` not implemented; signup activates directly. | Known limitation |

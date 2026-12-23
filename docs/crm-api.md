@@ -127,3 +127,19 @@ Figures are counted from the records on each request.
 `activity.updated` and `activity.deleted` go only to webhooks that name them. A
 webhook on `*` keeps receiving exactly the events it did before, because
 consumers such as PyCustomerHub reject types they do not know.
+
+## Members and invitations
+
+For administrators:
+
+| Call | What it does |
+| --- | --- |
+| `GET /rest/crm/invitations` | Open invitations |
+| `POST /rest/crm/invitations` `{email, roleId}` | Invites, and returns `link` once. Inviting the same address again replaces the link |
+| `DELETE /rest/crm/invitations/{id}` | Withdraws one |
+| `DELETE /rest/crm/members/{id}` | Removes a member and signs them out |
+
+Without a session: `POST /auth/invitations/lookup` `{token}` says what an
+invitation is for, and `POST /auth/invitations/accept` `{token, password}` joins.
+An address that already has an account gives its current password. An account
+belongs to one workspace at a time.

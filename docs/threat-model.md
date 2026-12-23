@@ -66,7 +66,7 @@ HMAC signature.
 | T-01 | Credential stuffing / brute force on signup/signin | Sessions, API keys | Account takeover | Medium | Argon2id, 10 attempts/15 min per account (in process), rate limit extension point | Medium (per-process only; multi-replica needs shared limiter) |
 | T-02 | Session token theft / replay | Sessions | Account takeover | Medium | 32-byte opaque token, SHA-256 at rest, HttpOnly/SameSite=Lax cookie, signout revokes | Low |
 | T-03 | Access token used on data API | CRM records | Unauthorized data access | Low | Data API rejects user access tokens; API key or session cookie only | Low |
-| T-04 | Cross-tenant data read | CRM records | Data breach | Low | Workspace derived from principal, validated schema name, membership re-checked per request, integration-tested | Low |
+| T-04 | Cross-tenant data read | CRM records | Data breach | Low | Workspace derived from principal, validated schema name, membership re-checked per request, every REST and GraphQL surface tested from another workspace (`tests/permissions.rs`) | Low |
 | T-05 | Cross-tenant data write | CRM records | Data tampering | Low | Same tenant context choke point; role capability enforcement on REST/GraphQL | Low |
 | T-06 | SQL injection via schema identifier | Database, CRM records | Data breach / tampering | Low | No user text interpolated; validated schema identifiers; integration test | Low |
 | T-07 | CSRF on cookie-authenticated unsafe requests | Sessions, CRM records | Unauthorized state change | Low | Origin check on unsafe cookie requests; bearer/API-key exempt | Low (SameSite=Lax + Origin; older browser/proxy review pending) |
@@ -77,7 +77,7 @@ HMAC signature.
 | T-12 | File upload path traversal / oversized upload | Files, storage | File overwrite, DoS | Low | 2 MiB body limit, UUID-addressed files, HMAC-signed expiring URLs, `UPLOAD_FILE`/`DOWNLOAD_FILE` flag checks | Low |
 | T-13 | Dependency vulnerability (supply chain) | All | Code execution, data breach | Medium | `cargo audit`, `cargo deny` planned for CI (not yet enabled) | Medium |
 | T-14 | Secret exfiltration via logs / env | `APP_SECRET`, webhook secrets | Full compromise | Low | Secrets env-only, never logged; `APP_SECRET` min 32 chars | Low |
-| T-15 | Privilege escalation via role mutation | Roles, permissions | Unauthorized admin actions | Low | Admin guard on object/field metadata writes and role/webhook settings mutations; built-in roles immutable | Low |
+| T-15 | Privilege escalation via role mutation | Roles, permissions | Unauthorized admin actions | Low | Admin guard on metadata, role, API-key and webhook operations; only owners grant or change owners and handle owner keys; roles in use cannot be deleted; built-in roles immutable; every GraphQL record operation tested against each missing right (`tests/permissions.rs`) | Low |
 | T-16 | Missing audit trail | Audit log | Undetectable tampering | Medium | Webhook delivery log (`core.webhook_deliveries`) with retry/terminal state; no general audit log yet | Medium |
 | T-17 | Token rotation replay | Refresh tokens | Session hijacking | Low | Opaque refresh tokens, rotated atomically, replay rejected via session `sid`, signout revokes | Low |
 | T-18 | Idempotency key reuse with different body | CRM records | 409 Conflict (safe failure) | Low | Body-hash conflict detection; keys expire; workspace-scoped | Low |

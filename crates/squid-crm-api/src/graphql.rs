@@ -2219,6 +2219,42 @@ fn require_admin<'a>(ctx: &'a Context<'_>) -> async_graphql::Result<&'a AuthCont
     Ok(auth)
 }
 
+/// A problem with the request that the database layer reports, or an internal one.
+fn domain_err(error: anyhow::Error) -> async_graphql::Error {
+    gql_err(crate::members::app_error(error))
+}
+
+/// The role to hand out, refused when it is above the caller's own.
+async fn grantable_role(
+    state: &AppState,
+    auth: &AuthContext,
+    role_id: Uuid,
+) -> async_graphql::Result<squid_crm_core::RoleRecord> {
+    crate::members::grantable_role(state, auth, role_id)
+        .await
+        .map_err(gql_err)
+}
+
+/// An API key, refused when only an owner may handle it: whoever gets its
+/// token acts with its role.
+async fn reachable_api_key(
+    state: &AppState,
+    auth: &AuthContext,
+    id: Uuid,
+) -> async_graphql::Result<Option<ApiKey>> {
+    let key = state
+        .db
+        .get_api_key(auth.workspace_id, id)
+        .await
+        .map_err(|e| gql_err(AppError::Internal(anyhow::anyhow!(e))))?;
+    if key.as_ref().is_some_and(|key| key.role == Role::Owner) && auth.role != Role::Owner {
+        return Err(gql_err(AppError::Forbidden(
+            "Only an owner can manage this API key".to_string(),
+        )));
+    }
+    Ok(key)
+}
+
 fn string_op_matches(ops: &[StringOp], actual: Option<&str>) -> bool {
     let actual = actual.unwrap_or_default();
     ops.iter().all(|op| match op {
@@ -3263,7 +3299,7 @@ impl TaskTargetGql {
         let Some(id) = self.target_company_id else {
             return Ok(None);
         };
-        let auth = require_auth(ctx)?;
+        let auth = require_data_capability(ctx, DataCapability::Read).await?;
         state(ctx)
             .db
             .get_company(auth.workspace_id, id)
@@ -3278,7 +3314,7 @@ impl TaskTargetGql {
         let Some(id) = self.target_opportunity_id else {
             return Ok(None);
         };
-        let auth = require_auth(ctx)?;
+        let auth = require_data_capability(ctx, DataCapability::Read).await?;
         state(ctx)
             .db
             .get_opportunity(auth.workspace_id, id)
@@ -3290,7 +3326,7 @@ impl TaskTargetGql {
         let Some(id) = self.target_person_id else {
             return Ok(None);
         };
-        let auth = require_auth(ctx)?;
+        let auth = require_data_capability(ctx, DataCapability::Read).await?;
         state(ctx)
             .db
             .get_person(auth.workspace_id, id)
@@ -3315,7 +3351,7 @@ impl NoteTargetGql {
         let Some(id) = self.target_company_id else {
             return Ok(None);
         };
-        let auth = require_auth(ctx)?;
+        let auth = require_data_capability(ctx, DataCapability::Read).await?;
         state(ctx)
             .db
             .get_company(auth.workspace_id, id)
@@ -3330,7 +3366,7 @@ impl NoteTargetGql {
         let Some(id) = self.target_opportunity_id else {
             return Ok(None);
         };
-        let auth = require_auth(ctx)?;
+        let auth = require_data_capability(ctx, DataCapability::Read).await?;
         state(ctx)
             .db
             .get_opportunity(auth.workspace_id, id)
@@ -3342,7 +3378,7 @@ impl NoteTargetGql {
         let Some(id) = self.target_person_id else {
             return Ok(None);
         };
-        let auth = require_auth(ctx)?;
+        let auth = require_data_capability(ctx, DataCapability::Read).await?;
         state(ctx)
             .db
             .get_person(auth.workspace_id, id)
@@ -3475,7 +3511,7 @@ impl QueryRoot {
         included_object_name_singulars: Option<Vec<String>>,
         filter: Option<ObjectRecordFilterInput>,
     ) -> async_graphql::Result<SearchResultConnection> {
-        let auth = require_auth(ctx)?;
+        let auth = require_data_capability(ctx, DataCapability::Read).await?;
         let mut hits = state(ctx)
             .db
             .search_records(
@@ -3654,7 +3690,7 @@ impl QueryRoot {
     }
 
     async fn webhooks(&self, ctx: &Context<'_>) -> async_graphql::Result<Vec<WebhookRecord>> {
-        let auth = require_auth(ctx)?;
+        let auth = require_admin(ctx)?;
         state(ctx)
             .db
             .list_webhooks(auth.workspace_id)
@@ -3667,7 +3703,7 @@ impl QueryRoot {
         ctx: &Context<'_>,
         id: Uuid,
     ) -> async_graphql::Result<Option<WebhookRecord>> {
-        let auth = require_auth(ctx)?;
+        let auth = require_admin(ctx)?;
         state(ctx)
             .db
             .get_webhook(auth.workspace_id, id)
@@ -3765,7 +3801,7 @@ impl QueryRoot {
         ctx: &Context<'_>,
         object_metadata_id: Uuid,
     ) -> async_graphql::Result<Vec<Uuid>> {
-        let auth = require_auth(ctx)?;
+        let auth = require_data_capability(ctx, DataCapability::Read).await?;
         let _ = state(ctx)
             .db
             .get_object(auth.workspace_id, object_metadata_id)
@@ -4046,7 +4082,7 @@ impl QueryRoot {
     }
 
     async fn api_keys(&self, ctx: &Context<'_>) -> async_graphql::Result<Vec<ApiKeyGql>> {
-        let auth = require_auth(ctx)?;
+        let auth = require_admin(ctx)?;
         let roles = role_map(state(ctx), auth.workspace_id).await?;
         Ok(state(ctx)
             .db
@@ -4063,7 +4099,7 @@ impl QueryRoot {
         ctx: &Context<'_>,
         input: GetApiKeyInput,
     ) -> async_graphql::Result<Option<ApiKeyGql>> {
-        let auth = require_auth(ctx)?;
+        let auth = require_admin(ctx)?;
         let roles = role_map(state(ctx), auth.workspace_id).await?;
         Ok(state(ctx)
             .db
@@ -4542,7 +4578,7 @@ impl QueryRoot {
         order_by: Option<Vec<serde_json::Value>>,
     ) -> async_graphql::Result<TaskTargetConnection> {
         let order = json_order_terms(order_by.as_deref().unwrap_or_default());
-        let auth = require_auth(ctx)?;
+        let auth = require_data_capability(ctx, DataCapability::Read).await?;
         let filter = filter.unwrap_or_default();
         let mut targets = state(ctx)
             .db
@@ -4592,7 +4628,7 @@ impl QueryRoot {
         ctx: &Context<'_>,
         filter: TaskTargetFilterInput,
     ) -> async_graphql::Result<Option<TaskTargetGql>> {
-        let auth = require_auth(ctx)?;
+        let auth = require_data_capability(ctx, DataCapability::Read).await?;
         let targets = state(ctx)
             .db
             .list_task_targets(
@@ -4635,7 +4671,7 @@ impl QueryRoot {
         order_by: Option<Vec<serde_json::Value>>,
     ) -> async_graphql::Result<NoteTargetConnection> {
         let order = json_order_terms(order_by.as_deref().unwrap_or_default());
-        let auth = require_auth(ctx)?;
+        let auth = require_data_capability(ctx, DataCapability::Read).await?;
         let filter = filter.unwrap_or_default();
         let mut targets = state(ctx)
             .db
@@ -4685,7 +4721,7 @@ impl QueryRoot {
         ctx: &Context<'_>,
         filter: NoteTargetFilterInput,
     ) -> async_graphql::Result<Option<NoteTargetGql>> {
-        let auth = require_auth(ctx)?;
+        let auth = require_data_capability(ctx, DataCapability::Read).await?;
         let targets = state(ctx)
             .db
             .list_note_targets(
@@ -4720,7 +4756,7 @@ impl QueryRoot {
         ctx: &Context<'_>,
         filter: TaskFilterInput,
     ) -> async_graphql::Result<Option<TaskGql>> {
-        let auth = require_auth(ctx)?;
+        let auth = require_data_capability(ctx, DataCapability::Read).await?;
         let (tasks, _) = state(ctx)
             .db
             .list_tasks(auth.workspace_id, 10_000, 0)
@@ -4816,7 +4852,7 @@ impl QueryRoot {
         ctx: &Context<'_>,
         filter: NoteFilterInput,
     ) -> async_graphql::Result<Option<NoteGql>> {
-        let auth = require_auth(ctx)?;
+        let auth = require_data_capability(ctx, DataCapability::Read).await?;
         let (notes, _) = state(ctx)
             .db
             .list_notes(auth.workspace_id, 10_000, 0)
@@ -5052,7 +5088,7 @@ impl MutationRoot {
         ctx: &Context<'_>,
         input: CreateOneIndexInput,
     ) -> async_graphql::Result<squid_crm_core::IndexMetadata> {
-        let auth = require_auth(ctx)?;
+        let auth = require_admin(ctx)?;
         if input.index.fields.is_empty() {
             return Err(gql_err(AppError::BadRequest(
                 "At least one field is required".to_string(),
@@ -5070,7 +5106,7 @@ impl MutationRoot {
         ctx: &Context<'_>,
         input: DeleteOneIndexInput,
     ) -> async_graphql::Result<squid_crm_core::IndexMetadata> {
-        let auth = require_auth(ctx)?;
+        let auth = require_admin(ctx)?;
         state(ctx)
             .db
             .delete_index(auth.workspace_id, input.id)
@@ -5374,7 +5410,7 @@ impl MutationRoot {
         ctx: &Context<'_>,
         inputs: Vec<UpdateViewGroupMutationInput>,
     ) -> async_graphql::Result<Vec<ViewGroup>> {
-        let auth = require_auth(ctx)?;
+        let auth = require_view_write(ctx).await?;
         let updates: Vec<(Uuid, UpdateViewGroupInput)> = inputs
             .into_iter()
             .map(|input| (input.id, input.update))
@@ -5982,7 +6018,7 @@ impl MutationRoot {
         ctx: &Context<'_>,
         input: CreateApiKeyInput,
     ) -> async_graphql::Result<ApiKeyGql> {
-        let auth = require_auth(ctx)?;
+        let auth = require_admin(ctx)?;
         let Some(user_id) = auth.user_id else {
             return Err(gql_err(AppError::Forbidden(
                 "API keys cannot create API keys".to_string(),
@@ -5994,6 +6030,12 @@ impl MutationRoot {
             )));
         }
         let expires_at = parse_expiry(&input.expires_at).map_err(gql_err)?;
+        let role = grantable_role(state(ctx), auth, input.role_id).await?;
+        if !role.can_be_assigned_to_api_keys {
+            return Err(gql_err(AppError::BadRequest(
+                "This role cannot be given to API keys".to_string(),
+            )));
+        }
 
         let key = state(ctx)
             .db
@@ -6001,23 +6043,16 @@ impl MutationRoot {
                 auth.workspace_id,
                 Some(user_id),
                 input.name.trim(),
-                auth.role,
+                Role::Member,
                 expires_at,
             )
             .await
             .map_err(|e| gql_err(AppError::Internal(anyhow::anyhow!(e))))?;
-        if state(ctx)
+        state(ctx)
             .db
-            .get_role(auth.workspace_id, input.role_id)
+            .assign_role_to_api_key(auth.workspace_id, key.id, input.role_id)
             .await
-            .map_err(|e| gql_err(AppError::Internal(e)))?
-            .is_some()
-        {
-            let _ = state(ctx)
-                .db
-                .assign_role_to_api_key(auth.workspace_id, key.id, input.role_id)
-                .await;
-        }
+            .map_err(|e| gql_err(AppError::Internal(e)))?;
         let roles = role_map(state(ctx), auth.workspace_id).await?;
         let key = state(ctx)
             .db
@@ -6034,15 +6069,12 @@ impl MutationRoot {
         api_key_id: uuid::Uuid,
         expires_at: String,
     ) -> async_graphql::Result<ApiKeyToken> {
-        let auth = require_auth(ctx)?;
+        let auth = require_admin(ctx)?;
         let expires_at = parse_expiry(&expires_at).map_err(gql_err)?;
         let state = state(ctx);
 
-        state
-            .db
-            .get_api_key(auth.workspace_id, api_key_id)
-            .await
-            .map_err(|e| gql_err(AppError::Internal(anyhow::anyhow!(e))))?
+        reachable_api_key(state, auth, api_key_id)
+            .await?
             .ok_or_else(|| gql_err(AppError::NotFound("Record not found".to_string())))?;
 
         let token = format!(
@@ -6393,7 +6425,7 @@ impl MutationRoot {
             .db
             .delete_role(auth.workspace_id, role_id)
             .await
-            .map_err(|e| gql_err(AppError::Internal(e)))?;
+            .map_err(domain_err)?;
         if !deleted {
             return Err(gql_err(AppError::NotFound("Role not found".to_string())));
         }
@@ -6412,11 +6444,22 @@ impl MutationRoot {
                 "Insufficient permissions".to_string(),
             )));
         }
+        let role = grantable_role(state(ctx), auth, role_id).await?;
+        if !role.can_be_assigned_to_users {
+            return Err(gql_err(AppError::BadRequest(
+                "This role cannot be given to members".to_string(),
+            )));
+        }
         let updated = state(ctx)
             .db
-            .update_workspace_member_role(auth.workspace_id, workspace_member_id, role_id)
+            .update_workspace_member_role(
+                auth.workspace_id,
+                workspace_member_id,
+                role_id,
+                auth.role == Role::Owner,
+            )
             .await
-            .map_err(|e| gql_err(AppError::Internal(e)))?;
+            .map_err(domain_err)?;
         if !updated {
             return Err(gql_err(AppError::NotFound(
                 "Workspace member or role not found".to_string(),
@@ -6456,6 +6499,13 @@ impl MutationRoot {
                 "Insufficient permissions".to_string(),
             )));
         }
+        let role = grantable_role(state(ctx), auth, role_id).await?;
+        if !role.can_be_assigned_to_api_keys {
+            return Err(gql_err(AppError::BadRequest(
+                "This role cannot be given to API keys".to_string(),
+            )));
+        }
+        reachable_api_key(state(ctx), auth, api_key_id).await?;
         let updated = state(ctx)
             .db
             .assign_role_to_api_key(auth.workspace_id, api_key_id, role_id)
@@ -6474,7 +6524,8 @@ impl MutationRoot {
         ctx: &Context<'_>,
         input: RevokeApiKeyInput,
     ) -> async_graphql::Result<Option<ApiKeyGql>> {
-        let auth = require_auth(ctx)?;
+        let auth = require_admin(ctx)?;
+        reachable_api_key(state(ctx), auth, input.id).await?;
         let roles = role_map(state(ctx), auth.workspace_id).await?;
         Ok(state(ctx)
             .db
@@ -6491,7 +6542,7 @@ impl MutationRoot {
         #[graphql(default)] _upsert: bool,
         _share_with: Option<Vec<ShareWithInput>>,
     ) -> async_graphql::Result<Vec<Person>> {
-        let auth = require_auth(ctx)?;
+        let auth = require_data_capability(ctx, DataCapability::Update).await?;
         let state = state(ctx);
         let mut people = Vec::with_capacity(data.len());
         for data in data {
@@ -6518,7 +6569,7 @@ impl MutationRoot {
         data: PersonUpdateInputGql,
         filter: PersonFilterInput,
     ) -> async_graphql::Result<Vec<Person>> {
-        let auth = require_auth(ctx)?;
+        let auth = require_data_capability(ctx, DataCapability::Update).await?;
         let filter = filter.to_expr().ok_or_else(|| {
             gql_err(AppError::BadRequest(
                 "updatePeople requires a non-empty filter".to_string(),
@@ -6550,7 +6601,7 @@ impl MutationRoot {
         ctx: &Context<'_>,
         filter: PersonFilterInput,
     ) -> async_graphql::Result<Vec<Person>> {
-        let auth = require_auth(ctx)?;
+        let auth = require_data_capability(ctx, DataCapability::SoftDelete).await?;
         let filter = filter.to_expr().ok_or_else(|| {
             gql_err(AppError::BadRequest(
                 "deletePeople requires a non-empty filter".to_string(),
@@ -6586,7 +6637,7 @@ impl MutationRoot {
         ctx: &Context<'_>,
         filter: PersonFilterInput,
     ) -> async_graphql::Result<Vec<Person>> {
-        let auth = require_auth(ctx)?;
+        let auth = require_data_capability(ctx, DataCapability::Destroy).await?;
         let filter = filter.to_expr().ok_or_else(|| {
             gql_err(AppError::BadRequest(
                 "destroyPeople requires a non-empty filter".to_string(),
@@ -6622,7 +6673,7 @@ impl MutationRoot {
         ctx: &Context<'_>,
         filter: PersonFilterInput,
     ) -> async_graphql::Result<Vec<Person>> {
-        let auth = require_auth(ctx)?;
+        let auth = require_data_capability(ctx, DataCapability::Update).await?;
         let filter = filter.to_expr().ok_or_else(|| {
             gql_err(AppError::BadRequest(
                 "restorePeople requires a non-empty filter".to_string(),
@@ -6957,7 +7008,7 @@ impl MutationRoot {
             .db
             .create_opportunity(auth.workspace_id, &input)
             .await
-            .map_err(|e| gql_err(AppError::Internal(e)))?;
+            .map_err(domain_err)?;
         crate::rest::emit_webhooks(
             state,
             auth.workspace_id,
@@ -6981,7 +7032,7 @@ impl MutationRoot {
             .db
             .update_opportunity(auth.workspace_id, id, &input)
             .await
-            .map_err(|e| gql_err(AppError::Internal(e)))?
+            .map_err(domain_err)?
             .ok_or_else(|| gql_err(AppError::NotFound("Record not found".to_string())))?;
         crate::rest::emit_webhooks(
             state,
@@ -7463,7 +7514,7 @@ impl MutationRoot {
         ctx: &Context<'_>,
         id: Uuid,
     ) -> async_graphql::Result<TaskTargetGql> {
-        let auth = require_auth(ctx)?;
+        let auth = require_data_capability(ctx, DataCapability::Destroy).await?;
         let state = state(ctx);
         let target = state
             .db
@@ -7517,7 +7568,7 @@ impl MutationRoot {
         #[graphql(default)] _upsert: bool,
         _share_with: Option<Vec<ShareWithInput>>,
     ) -> async_graphql::Result<Vec<TaskTargetGql>> {
-        let auth = require_auth(ctx)?;
+        let auth = require_data_capability(ctx, DataCapability::Update).await?;
         let state = state(ctx);
         let mut created = Vec::with_capacity(data.len());
         for item in data {
@@ -7548,7 +7599,7 @@ impl MutationRoot {
         data: UpdateTaskTargetInputGql,
         filter: TaskTargetFilterInput,
     ) -> async_graphql::Result<Vec<TaskTargetGql>> {
-        let auth = require_auth(ctx)?;
+        let auth = require_data_capability(ctx, DataCapability::Update).await?;
         let state = state(ctx);
         let input: squid_crm_core::UpdateTaskTargetInput = data.into();
         let targets = state
@@ -7584,7 +7635,7 @@ impl MutationRoot {
         ctx: &Context<'_>,
         filter: TaskTargetFilterInput,
     ) -> async_graphql::Result<Vec<TaskTargetGql>> {
-        let auth = require_auth(ctx)?;
+        let auth = require_data_capability(ctx, DataCapability::SoftDelete).await?;
         let state = state(ctx);
         let targets = state
             .db
@@ -7617,7 +7668,7 @@ impl MutationRoot {
         ctx: &Context<'_>,
         filter: TaskTargetFilterInput,
     ) -> async_graphql::Result<Vec<TaskTargetGql>> {
-        let auth = require_auth(ctx)?;
+        let auth = require_data_capability(ctx, DataCapability::Update).await?;
         let state = state(ctx);
         let targets = state
             .db
@@ -7652,7 +7703,7 @@ impl MutationRoot {
         ctx: &Context<'_>,
         filter: TaskTargetFilterInput,
     ) -> async_graphql::Result<Vec<TaskTargetGql>> {
-        let auth = require_auth(ctx)?;
+        let auth = require_data_capability(ctx, DataCapability::Destroy).await?;
         let state = state(ctx);
         let targets = state
             .db
@@ -7711,7 +7762,7 @@ impl MutationRoot {
         ctx: &Context<'_>,
         id: Uuid,
     ) -> async_graphql::Result<NoteTargetGql> {
-        let auth = require_auth(ctx)?;
+        let auth = require_data_capability(ctx, DataCapability::Destroy).await?;
         let state = state(ctx);
         let target = state
             .db
@@ -7765,7 +7816,7 @@ impl MutationRoot {
         #[graphql(default)] _upsert: bool,
         _share_with: Option<Vec<ShareWithInput>>,
     ) -> async_graphql::Result<Vec<NoteTargetGql>> {
-        let auth = require_auth(ctx)?;
+        let auth = require_data_capability(ctx, DataCapability::Update).await?;
         let state = state(ctx);
         let mut created = Vec::with_capacity(data.len());
         for item in data {
@@ -7796,7 +7847,7 @@ impl MutationRoot {
         data: UpdateNoteTargetInputGql,
         filter: NoteTargetFilterInput,
     ) -> async_graphql::Result<Vec<NoteTargetGql>> {
-        let auth = require_auth(ctx)?;
+        let auth = require_data_capability(ctx, DataCapability::Update).await?;
         let state = state(ctx);
         let input: squid_crm_core::UpdateNoteTargetInput = data.into();
         let targets = state
@@ -7832,7 +7883,7 @@ impl MutationRoot {
         ctx: &Context<'_>,
         filter: NoteTargetFilterInput,
     ) -> async_graphql::Result<Vec<NoteTargetGql>> {
-        let auth = require_auth(ctx)?;
+        let auth = require_data_capability(ctx, DataCapability::SoftDelete).await?;
         let state = state(ctx);
         let targets = state
             .db
@@ -7865,7 +7916,7 @@ impl MutationRoot {
         ctx: &Context<'_>,
         filter: NoteTargetFilterInput,
     ) -> async_graphql::Result<Vec<NoteTargetGql>> {
-        let auth = require_auth(ctx)?;
+        let auth = require_data_capability(ctx, DataCapability::Destroy).await?;
         let state = state(ctx);
         let targets = state
             .db

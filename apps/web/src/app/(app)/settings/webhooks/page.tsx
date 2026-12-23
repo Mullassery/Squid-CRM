@@ -217,6 +217,15 @@ export default function WebhooksPage() {
     }
   }
 
+  if (webhooks.error) {
+    return (
+      <>
+        <PageHeader title="Webhooks" />
+        <Alert tone="error">{webhooks.error}</Alert>
+      </>
+    );
+  }
+
   return (
     <>
       <PageHeader

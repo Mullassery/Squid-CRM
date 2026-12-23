@@ -950,6 +950,7 @@ pub async fn list_audience_exports(
     Path(id): Path<Uuid>,
 ) -> AppResult<Json<serde_json::Value>> {
     let auth = require_capability(&state, &headers, Capability::Read).await?;
+    load_audience_for_workspace(&state, auth.workspace_id, id).await?;
     let records = state
         .db
         .list_audience_exports(auth.workspace_id, id)
@@ -1150,7 +1151,7 @@ pub async fn import_opportunities(
     let auth = require_capability(&state, &headers, Capability::Update).await?;
     let (columns, rows) = csv_import_rows(&body)?;
     let mut imported = 0i64;
-    for values in rows {
+    for (row, values) in rows.into_iter().enumerate() {
         let input = CreateOpportunityInput {
             name: csv_value(&columns, &values, "name"),
             stage: csv_value(&columns, &values, "stage")
@@ -1173,7 +1174,13 @@ pub async fn import_opportunities(
             .db
             .create_opportunity(auth.workspace_id, &input)
             .await
-            .map_err(AppError::Internal)?;
+            .map_err(|error| match crate::members::app_error(error) {
+                AppError::Conflict(message) => AppError::Conflict(format!(
+                    "Row {}: {message}. {imported} imported before it",
+                    row + 1
+                )),
+                other => other,
+            })?;
         imported += 1;
     }
     Ok(Json(json!({ "imported": imported })))
@@ -2058,7 +2065,7 @@ pub async fn create_opportunity(
         .db
         .create_opportunity(auth.workspace_id, &input)
         .await
-        .map_err(AppError::Internal)?;
+        .map_err(crate::members::app_error)?;
     let mut body = json!({ "data": { "createOpportunity": opportunity } });
     shape.project(
         &mut body["data"]["createOpportunity"],
@@ -2088,7 +2095,7 @@ pub async fn update_opportunity(
         .db
         .update_opportunity(auth.workspace_id, id, &input)
         .await
-        .map_err(AppError::Internal)?
+        .map_err(crate::members::app_error)?
         .ok_or_else(|| AppError::NotFound("Record not found".to_string()))?;
     let mut body = json!({ "data": { "updateOpportunity": opportunity } });
     shape.project(
