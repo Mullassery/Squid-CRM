@@ -57,10 +57,15 @@ async fn main() -> anyhow::Result<()> {
 
     tracing::info!(addr = %bind_addr, "squid-crm-server listening");
 
-    axum::serve(listener, app(state))
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("server error")?;
+    // Connect info gives handlers the peer address (the credential limiter
+    // keys on it).
+    axum::serve(
+        listener,
+        app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .context("server error")?;
 
     Ok(())
 }

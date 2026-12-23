@@ -376,17 +376,113 @@ pub async fn download_file(
             .await
             .map_err(|error| AppError::Internal(anyhow::anyhow!(error)))?;
     }
+    // Only raster images open in the browser; anything else (SVG and HTML
+    // can run script) is downloaded. nosniff stops the browser guessing a
+    // type, and the CSP sandbox keeps even a rendered file from running
+    // script with this origin's cookies.
+    let disposition = if inline_safe(&file.content_type) {
+        "inline"
+    } else {
+        "attachment"
+    };
     Ok((
         [
             (axum::http::header::CONTENT_TYPE, file.content_type.clone()),
             (
                 axum::http::header::CONTENT_DISPOSITION,
-                format!("inline; filename=\"{}\"", file.filename),
+                content_disposition(disposition, &file.filename),
+            ),
+            (
+                axum::http::header::X_CONTENT_TYPE_OPTIONS,
+                "nosniff".to_string(),
+            ),
+            (
+                axum::http::header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox"
+                    .to_string(),
             ),
         ],
         content,
     )
         .into_response())
+}
+
+/// Content types a browser can show without running anything.
+fn inline_safe(content_type: &str) -> bool {
+    let essence = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        essence.as_str(),
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/avif"
+    )
+}
+
+/// `Content-Disposition` with the name escaped: a plain ASCII `filename`
+/// (quotes, backslashes, control and non-ASCII characters replaced) and
+/// the exact name as RFC 5987 `filename*`. The name used to go in raw, so a
+/// quote or line break in it could rewrite the header.
+fn content_disposition(kind: &str, filename: &str) -> String {
+    let fallback: String = filename
+        .chars()
+        .map(|c| {
+            if c.is_ascii() && !c.is_ascii_control() && c != '"' && c != '\\' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let encoded: String = filename
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+    format!("{kind}; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
+}
+
+#[cfg(test)]
+mod download_header_tests {
+    use super::{content_disposition, inline_safe};
+
+    #[test]
+    fn only_raster_images_are_inline() {
+        assert!(inline_safe("image/png"));
+        assert!(inline_safe("IMAGE/JPEG; charset=binary"));
+        for unsafe_type in [
+            "image/svg+xml",
+            "text/html",
+            "application/xhtml+xml",
+            "application/pdf",
+            "",
+        ] {
+            assert!(!inline_safe(unsafe_type), "{unsafe_type}");
+        }
+    }
+
+    #[test]
+    fn filenames_cannot_break_out_of_the_header() {
+        let header = content_disposition("attachment", "a\"; x=1\r\nSet-Cookie: s=1.svg");
+        assert!(!header.contains('\r') && !header.contains('\n'));
+        assert!(
+            header.starts_with("attachment; filename=\"a_; x=1__Set-Cookie: s=1.svg\";"),
+            "{header}"
+        );
+        assert!(axum::http::HeaderValue::from_str(&header).is_ok());
+        let unicode = content_disposition("inline", "résumé.png");
+        assert_eq!(
+            unicode,
+            "inline; filename=\"r_sum_.png\"; filename*=UTF-8''r%C3%A9sum%C3%A9.png"
+        );
+    }
 }
 
 pub async fn list_people(
@@ -3445,11 +3541,10 @@ pub(crate) async fn emit_webhooks(
             }
         }
     }
-    let client = match reqwest::Client::builder()
-        .timeout(WEBHOOK_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-    {
+    let client = match crate::outbound::client(
+        &crate::outbound::OutboundPolicy::from_config(&state.config),
+        WEBHOOK_TIMEOUT,
+    ) {
         Ok(client) => client,
         Err(error) => {
             tracing::error!(%error, "failed to build webhook HTTP client");
@@ -3537,6 +3632,22 @@ async fn deliver_webhook(
     body: &[u8],
     signature: &str,
 ) {
+    let policy = crate::outbound::OutboundPolicy::from_config(&state.config);
+    if !crate::outbound::url_allowed(target_url, &policy) {
+        let _ = state
+            .db
+            .record_webhook_delivery(
+                workspace_id,
+                delivery_id,
+                start_attempt + 1,
+                None,
+                Some("webhook target address is not allowed"),
+                "failed",
+            )
+            .await;
+        tracing::warn!(webhook_id = %hook_id, event_id = %event_id, "webhook target address is not allowed");
+        return;
+    }
     for attempt in (start_attempt + 1)..=WEBHOOK_MAX_ATTEMPTS {
         let response = client
             .post(target_url)
@@ -3659,6 +3770,19 @@ async fn deliver_webhook(
                     tokio::time::sleep(delay).await;
                     continue;
                 }
+                // Record the final state: the row used to stay "pending"
+                // for ever, and replay only picks up "failed" rows.
+                let _ = state
+                    .db
+                    .record_webhook_delivery(
+                        workspace_id,
+                        delivery_id,
+                        attempt,
+                        None,
+                        Some(&error.to_string()),
+                        "failed",
+                    )
+                    .await;
                 tracing::warn!(
                     webhook_id = %hook_id,
                     event_id = %event_id,
@@ -3735,11 +3859,11 @@ pub(crate) async fn replay_webhook_delivery(
         )
         .await
         .map_err(AppError::Internal)?;
-    let client = reqwest::Client::builder()
-        .timeout(WEBHOOK_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|error| AppError::Internal(anyhow::anyhow!(error)))?;
+    let client = crate::outbound::client(
+        &crate::outbound::OutboundPolicy::from_config(&state.config),
+        WEBHOOK_TIMEOUT,
+    )
+    .map_err(|error| AppError::Internal(anyhow::anyhow!(error)))?;
     let state = state.clone();
     let event = delivery.event.clone();
     let event_id = delivery.event_id;
@@ -3791,11 +3915,11 @@ pub(crate) async fn requeue_webhook_delivery(
         .expect("HMAC accepts any key length");
     mac.update(&body);
     let signature = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
-    let client = reqwest::Client::builder()
-        .timeout(WEBHOOK_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|error| AppError::Internal(anyhow::anyhow!(error)))?;
+    let client = crate::outbound::client(
+        &crate::outbound::OutboundPolicy::from_config(&state.config),
+        WEBHOOK_TIMEOUT,
+    )
+    .map_err(|error| AppError::Internal(anyhow::anyhow!(error)))?;
     let state = state.clone();
     let event = delivery.event.clone();
     let event_id = delivery.event_id;
@@ -3824,52 +3948,13 @@ pub(crate) fn http_job_url_allowed(
     allowed_hosts: &[String],
     allow_private: bool,
 ) -> bool {
-    let Ok(parsed) = reqwest::Url::parse(url) else {
-        return false;
-    };
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return false;
-    }
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    let host = host.trim_matches(['[', ']']).to_ascii_lowercase();
-    if allowed_hosts
-        .iter()
-        .any(|allowed| allowed.eq_ignore_ascii_case(&host))
-    {
-        return true;
-    }
-    if allow_private {
-        return true;
-    }
-    if host == "localhost" || host.ends_with(".localhost") {
-        return false;
-    }
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        match ip {
-            std::net::IpAddr::V4(ip) => {
-                if ip.is_private()
-                    || ip.is_loopback()
-                    || ip.is_link_local()
-                    || ip.is_unspecified()
-                    || ip.is_broadcast()
-                {
-                    return false;
-                }
-            }
-            std::net::IpAddr::V6(ip) => {
-                if ip.is_loopback()
-                    || ip.is_unspecified()
-                    || ip.is_unique_local()
-                    || ip.is_unicast_link_local()
-                {
-                    return false;
-                }
-            }
-        }
-    }
-    true
+    crate::outbound::url_allowed(
+        url,
+        &crate::outbound::OutboundPolicy {
+            allow_private,
+            allowed_hosts: allowed_hosts.to_vec(),
+        },
+    )
 }
 
 async fn execute_job(state: &AppState, job: &squid_crm_db::JobRecord) -> AppResult<()> {
@@ -3921,9 +4006,14 @@ async fn execute_job(state: &AppState, job: &squid_crm_db::JobRecord) -> AppResu
                 .to_ascii_uppercase();
             let method = reqwest::Method::from_bytes(method.as_bytes())
                 .map_err(|_| AppError::BadRequest("Invalid HTTP method".to_string()))?;
-            let mut request = reqwest::Client::new()
-                .request(method, url)
-                .timeout(std::time::Duration::from_secs(10));
+            // Resolved addresses are checked too, and redirects are not
+            // followed (the URL check alone missed both).
+            let client = crate::outbound::client(
+                &crate::outbound::OutboundPolicy::from_config(&state.config),
+                std::time::Duration::from_secs(10),
+            )
+            .map_err(|error| AppError::Internal(anyhow::anyhow!(error)))?;
+            let mut request = client.request(method, url);
             if let Some(headers) = job
                 .payload
                 .get("headers")

@@ -2215,3 +2215,35 @@ async fn older_workspaces_are_upgraded_once_and_keep_their_lead_object() {
         ["STAGE_CHANGED"]
     );
 }
+
+#[tokio::test]
+async fn a_webhook_whose_last_attempt_fails_to_connect_ends_failed() {
+    let crm = Crm::new().await;
+    let hook = crm.hook(&["company.created"]).await; // 127.0.0.1:9: nothing listens
+    crm.create("company", json!({"name": "Unreachable Ltd"}))
+        .await;
+    let pool = sqlx::PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    // Eight attempts with backoff take about 16 s; wait up to 30 s.
+    let mut state = String::from("none");
+    for _ in 0..120 {
+        let row: Option<String> =
+            sqlx::query_scalar("SELECT state FROM core.webhook_deliveries WHERE webhook_id = $1")
+                .bind(hook)
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+        if let Some(s) = row {
+            state = s;
+            if state != "pending" {
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    assert_eq!(
+        state, "failed",
+        "the final transport error must be recorded"
+    );
+}

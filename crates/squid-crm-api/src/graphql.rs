@@ -50,6 +50,8 @@ pub type SquidCrmSchema = Schema<QueryRoot, MutationRoot, EmptySubscription>;
 pub struct GqlCtx {
     pub state: AppState,
     pub auth: Option<AuthContext>,
+    /// The caller's address, for the credential limiter.
+    pub client_addr: Option<std::net::IpAddr>,
     pub cookie: Arc<Mutex<Option<CookieAction>>>,
 }
 
@@ -5851,7 +5853,11 @@ impl MutationRoot {
         let email = normalize_email(&email).map_err(gql_err)?;
         state
             .auth_limiter
-            .check(&format!("signup:{email}"))
+            .check(&crate::auth::credential_key(
+                "signup",
+                ctx_data(ctx).client_addr,
+                &email,
+            ))
             .map_err(gql_err)?;
         let password_hash = hash_password(&password).map_err(gql_err)?;
         let display_name = workspace_name
@@ -5909,17 +5915,23 @@ impl MutationRoot {
     ) -> async_graphql::Result<LoginTokenPayload> {
         let state = state(ctx);
         let email = normalize_email(&email).map_err(gql_err)?;
-        let (user, password_hash) = state
+        // Same limiter and timing as the REST sign-in (this had neither).
+        state
+            .auth_limiter
+            .check(&crate::auth::credential_key(
+                "signin",
+                ctx_data(ctx).client_addr,
+                &email,
+            ))
+            .map_err(gql_err)?;
+        let Some((user, password_hash)) = state
             .db
             .find_user_by_email(&email)
             .await
             .map_err(|e| gql_err(AppError::Internal(anyhow::anyhow!(e))))?
-            .ok_or_else(|| {
-                gql_err(AppError::Unauthorized(
-                    "Invalid email or password".to_string(),
-                ))
-            })?;
-
+        else {
+            return Err(gql_err(crate::auth::refuse_unknown_user(&password)));
+        };
         verify_password(&password, &password_hash).map_err(gql_err)?;
 
         let login_token = state.tokens.issue_login(user.id).map_err(gql_err)?;
@@ -8078,6 +8090,7 @@ fn set_cookie(ctx: &Context<'_>, token: String, expires_at: DateTime<Utc>) {
 
 pub async fn graphql_handler(
     State(state): State<AppState>,
+    crate::auth::ClientAddr(client_addr): crate::auth::ClientAddr,
     uri: axum::http::Uri,
     headers: HeaderMap,
     request: GraphQLRequest,
@@ -8092,6 +8105,7 @@ pub async fn graphql_handler(
     request = request.data(GqlCtx {
         state: state.clone(),
         auth,
+        client_addr,
         cookie: cookie_slot.clone(),
     });
 
