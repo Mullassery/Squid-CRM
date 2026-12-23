@@ -35,9 +35,13 @@ test "$SIGNUP_STATUS" = "201" || { echo "signup failed: $SIGNUP_STATUS"; cat /tm
 
 ACCESS_TOKEN=$(python3 -c "import json;print(json.load(open('/tmp/squid-crm-smoke-signup.json'))['tokens']['accessOrWorkspaceAgnosticToken']['token'])")
 
+ROLE_ID=$(curl -s -X POST "${BASE}/metadata" -H "Authorization: Bearer ${ACCESS_TOKEN}" -H 'Content-Type: application/json' \
+  -d '{"query":"{ getRoles { id label } }"}' \
+  | python3 -c "import json,sys;print(next(r['id'] for r in json.load(sys.stdin)['data']['getRoles'] if r['label']=='Member'))")
+
 KEY_STATUS=$(curl -s -o /tmp/squid-crm-smoke-key.json -w '%{http_code}' \
   -X POST "${BASE}/metadata" -H "Authorization: Bearer ${ACCESS_TOKEN}" -H 'Content-Type: application/json' \
-  -d "{\"query\":\"mutation(\$input: CreateApiKeyInput!) { createApiKey(input:\$input) { id } }\",\"variables\":{\"input\":{\"name\":\"smoke\",\"expiresAt\":\"2035-01-01T00:00:00.000Z\",\"roleId\":\"$(python3 -c 'import uuid;print(uuid.uuid4())')\"}}}")
+  -d "{\"query\":\"mutation(\$input: CreateApiKeyInput!) { createApiKey(input:\$input) { id } }\",\"variables\":{\"input\":{\"name\":\"smoke\",\"expiresAt\":\"2035-01-01T00:00:00.000Z\",\"roleId\":\"${ROLE_ID}\"}}}")
 test "$KEY_STATUS" = "200" || { echo "api key creation failed: $KEY_STATUS"; cat /tmp/squid-crm-smoke-key.json; exit 1; }
 API_KEY_ID=$(python3 -c "import json;print(json.load(open('/tmp/squid-crm-smoke-key.json'))['data']['createApiKey']['id'])")
 
@@ -135,7 +139,7 @@ print('unauth OK: 403 contract matches')
 PY
 
 TOKEN="$TOKEN" BASE="$BASE" python3 - <<'PY'
-import json, os, urllib.error, urllib.request, uuid
+import json, os, urllib.error, urllib.request
 
 base = os.environ["BASE"]
 token = os.environ["TOKEN"]
@@ -147,10 +151,13 @@ def post(path, payload, bearer):
     with urllib.request.urlopen(req, timeout=15) as resp:
         return json.loads(resp.read())
 
+roles = post("/metadata", {"query": "{ getRoles { id label } }"}, token)
+role_id = next(r["id"] for r in roles["data"]["getRoles"] if r["label"] == "Member")
+
 key = post("/metadata", {
     "query": "mutation($i: CreateApiKeyInput!) { createApiKey(input: $i) { id } }",
     "variables": {"i": {"name": "smoke", "expiresAt": "2030-01-01T00:00:00Z",
-                        "roleId": str(uuid.uuid4())}},
+                        "roleId": role_id}},
 }, token)
 key_id = key["data"]["createApiKey"]["id"]
 
