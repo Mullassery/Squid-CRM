@@ -482,6 +482,10 @@ fn row_to_api_key(row: &sqlx::postgres::PgRow) -> ApiKey {
     }
 }
 
+/// Advisory lock key held exclusively while core migrations run, and shared
+/// while a workspace schema that refers to core functions is created.
+pub const MIGRATION_LOCK: i64 = 0x5351_4944_4d49_4700;
+
 impl Db {
     pub async fn connect(database_url: &str, max_connections: u32) -> anyhow::Result<Self> {
         let pool = PgPoolOptions::new()
@@ -500,7 +504,6 @@ impl Db {
     pub async fn migrate(&self) -> anyhow::Result<()> {
         // Serialise DDL across processes/tests: concurrent `CREATE SCHEMA IF
         // NOT EXISTS` can still race in PostgreSQL.
-        const MIGRATION_LOCK: i64 = 0x5351_4944_4d49_4700;
         let mut conn = self.pool.acquire().await?;
 
         sqlx::query("SELECT pg_advisory_lock($1)")
@@ -569,6 +572,13 @@ impl Db {
     /// Apply the CRM workspace migration unless it is already recorded.
     async fn apply_workspace_crm(&self, workspace_id: Uuid, schema: &str) -> anyhow::Result<()> {
         let mut tx = self.pool.begin().await?;
+        // Core migrations replace the functions these triggers refer to, and
+        // lock them in a different order: wait for a running migration, and
+        // hold off the next one. Workspaces do not block each other.
+        sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
+            .bind(MIGRATION_LOCK)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
             .bind(schema)
             .execute(&mut *tx)

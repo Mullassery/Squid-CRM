@@ -25,6 +25,8 @@ on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Signing up while a server starts no longer fails with a 500: creating a
+  workspace could deadlock with the core migrations (seen on PostgreSQL 16.16).
 - Python client 0.4.1: the README's `create_person` example works. The client's
   code is the same as in 0.4.0.
 
