@@ -106,6 +106,12 @@ fn person_body(first: &str, last: &str, email: &str) -> Value {
     })
 }
 
+/// The id of a workspace's built-in owner role.
+fn owner_role(workspace_id: &str) -> String {
+    let workspace: uuid::Uuid = workspace_id.parse().expect("workspace id");
+    uuid::Uuid::new_v5(&workspace, b"Owner").to_string()
+}
+
 /// Sign up and mint an API key for data-API calls.
 async fn signup(app: &Router, email: &str) -> (String, String) {
     let response = send(
@@ -149,7 +155,7 @@ async fn signup(app: &Router, email: &str) -> (String, String) {
                     "input": {
                         "name": "integration",
                         "expiresAt": expires_at,
-                        "roleId": uuid::Uuid::new_v4().to_string()
+                        "roleId": owner_role(&workspace_id)
                     }
                 }
             })),

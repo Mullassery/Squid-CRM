@@ -16,7 +16,7 @@ Axum · PostgreSQL · GraphQL · REST · multi-tenant · metadata-driven · Next
 [![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org/)
 [![Next.js](https://img.shields.io/badge/Next.js-16-black.svg)](https://nextjs.org/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-336791.svg)](https://www.postgresql.org/)
-[![Status](https://img.shields.io/badge/status-alpha-orange.svg)](#status-and-roadmap)
+[![Status](https://img.shields.io/badge/status-beta-blue.svg)](#status-and-roadmap)
 
 [![GitHub Stars](https://img.shields.io/github/stars/Mullassery/Squid-CRM?style=social)](https://github.com/Mullassery/Squid-CRM/stargazers)
 [![GitHub Forks](https://img.shields.io/github/forks/Mullassery/Squid-CRM?style=social)](https://github.com/Mullassery/Squid-CRM/forks)
@@ -24,13 +24,13 @@ Axum · PostgreSQL · GraphQL · REST · multi-tenant · metadata-driven · Next
 [![Open Issues](https://img.shields.io/github/issues/Mullassery/Squid-CRM)](https://github.com/Mullassery/Squid-CRM/issues)
 <!-- badges:end -->
 
-[Quick start](#quick-start) · [Features](#features) · [Architecture](#architecture) · [API](#api) · [Security](#security) · [Contributing](#contributing)
+[Quick start](#quick-start) · [Features](#features) · [Architecture](#architecture) · [API](#api) · [What is tested](#what-is-tested) · [Security](#security) · [Contributing](#contributing)
 
 </div>
 
 ---
 
-> **Status: alpha.** Squid-CRM is a self-hosted CRM made of a Rust API server and
+> **Status: beta.** Squid-CRM is a self-hosted CRM made of a Rust API server and
 > a first-party Next.js frontend. Core CRM data paths, auth, tenancy, roles,
 > custom objects, views, search, files and webhooks are implemented; coverage is
 > tracked openly per route and per resolver.
@@ -321,6 +321,26 @@ certify anything compliant.
 check`; its exit code is the outcome). See
 [`deploy/squid-crm-schedule.example.yaml`](deploy/squid-crm-schedule.example.yaml).
 `every` takes `s`, `m`, `h` or `d`; `at: "HH:MM"` (UTC) pins daily jobs.
+
+## What is tested
+
+**Well**: automated tests run the real code, including failures, against the real database or service it needs. **Partly**: only some paths are tested, or a local stand-in replaces the outside service. **No**: no automated test runs it. Try anything not marked **Well** with your own setup before you rely on it.
+
+| Area | Tested | How | Not tested |
+|---|---|---|---|
+| Tenant isolation, roles and permissions | **Well** | Each right of a role, API keys, webhooks, invitations and crossing workspaces, over REST and GraphQL on real PostgreSQL | No outside security review or fuzzing |
+| Sign-in, tokens, API keys | **Well** | Rotation, revocation and foreign origins on real PostgreSQL | OAuth and 2FA do not exist yet |
+| Leads, deals, pipelines, timeline, reports, duplicates, CSV | **Well** | REST and GraphQL on real PostgreSQL; the main flows in a real browser | Large data sets: there is no load test |
+| Custom objects, fields, views, search | **Well** | Created, used and deleted through the API on real PostgreSQL | No known gap |
+| Webhooks | **Well** | Signing, retries and repeat delivery against a local receiver | No known gap |
+| Data-subject requests, retention, restore after erasure | **Well** | Real PostgreSQL | With a running PyDSR; restoring a full backup |
+| Web client | **Partly** | 21 browser tests in Chromium, with a phone-size layout check | Safari and Firefox |
+| Backups and the scheduler | **Partly** | Unit tests: encryption, pruning and due times | Making and restoring a backup of a real database |
+| File storage on S3 | **Partly** | A local stand-in for S3 | Real S3 or another provider |
+| Python client and dlt/Airflow helpers | **Partly** | 16 tests with a local stand-in for the server | Against a running Squid-CRM |
+| Invitation emails | **No** | No test | Squid-CRM sends no email: you pass the link on yourself |
+
+Last checked: 2026-12-23.
 
 ## Security
 

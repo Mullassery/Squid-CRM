@@ -74,6 +74,7 @@ impl From<anyhow::Error> for Fail {
             Ok(CrmError::Invalid(message)) => Fail::App(AppError::BadRequest(message)),
             Ok(CrmError::NotFound(message)) => Fail::App(AppError::NotFound(message)),
             Ok(CrmError::Conflict(message)) => Fail::App(AppError::Conflict(message)),
+            Ok(CrmError::Forbidden(message)) => Fail::App(AppError::Forbidden(message)),
             Ok(CrmError::MissingFields(fields)) => Fail::Missing(fields),
             Err(error) => Fail::App(AppError::Internal(error)),
         }

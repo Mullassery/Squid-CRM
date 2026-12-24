@@ -135,6 +135,40 @@ test("members who may only read are not offered changes", async ({ page, api }) 
   await expect(page.getByLabel("Move Fixed to")).toHaveCount(0);
 });
 
+test("someone is invited, joins with the link and is removed", async ({ page, browser, baseURL }) => {
+  const email = `invited-${Date.now()}@example.com`;
+  await page.goto("/settings/members");
+  await page.getByRole("button", { name: "Invite" }).click();
+  await page.getByLabel("Email").fill(email);
+  await page.getByRole("button", { name: "Create link" }).click();
+  const link = await page.getByRole("textbox", { name: "Invitation link" }).inputValue();
+  expect(link).toContain(`${baseURL}/invite#`);
+
+  const guest = await (await browser.newContext({ baseURL })).newPage();
+  await guest.goto(link);
+  await expect(guest.getByRole("heading", { name: "Join Browser tests" })).toBeVisible();
+  await guest.getByLabel("Password").fill("a-long-enough-password");
+  await guest.getByRole("button", { name: "Join" }).click();
+  await expect(guest).toHaveURL(/dashboard/);
+  await guest.goto("/settings/members");
+  await expect(guest.getByText(email).first()).toBeVisible();
+  await expect(guest.getByRole("button", { name: /Invite|Remove/ })).toHaveCount(0);
+
+  for (const path of ["/settings/api-keys", "/settings/webhooks"]) {
+    await guest.goto(path);
+    await expect(guest.locator(".alert").first()).toBeVisible();
+    await expect(guest.getByRole("button", { name: /^New / })).toHaveCount(0);
+  }
+
+  await page.reload();
+  await page.getByRole("button", { name: `Remove ${email}` }).click();
+  await page.getByRole("button", { name: "Remove member" }).click();
+  await expect(page.getByText(`${email} no longer has access.`)).toBeVisible();
+  await guest.goto("/dashboard");
+  await expect(guest).toHaveURL(/signin/);
+  await guest.context().close();
+});
+
 const PAGES = ["/dashboard", "/objects/people", "/objects/leads", "/objects/notes", "/pipelines", "/forecast", "/activities", "/tasks", "/calendar", "/communications", "/audiences", "/reports", "/data-quality", "/files", "/search?q=ann", "/settings", "/settings/members", "/settings/pipelines", "/settings/metadata"];
 
 for (const [name, width] of [["phone", 375], ["tablet", 820], ["desktop", 1440]] as const) {

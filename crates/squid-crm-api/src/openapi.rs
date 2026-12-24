@@ -66,6 +66,15 @@ const CRM: &[(&str, &str, &str, &str)] = &[
     ("activities/{id}", "delete", "write", "Delete an activity"),
     ("associations", "post", "write", "Relate two records"),
     ("associations/{id}", "delete", "write", "Remove a relation"),
+    ("invitations", "get", "read", "Open invitations"),
+    ("invitations", "post", "write", "Invite someone by link"),
+    (
+        "invitations/{id}",
+        "delete",
+        "write",
+        "Withdraw an invitation",
+    ),
+    ("members/{id}", "delete", "write", "Remove a member"),
     ("pipelines", "get", "read", "Pipelines with their stages"),
     ("pipelines", "post", "write", "Create a pipeline"),
     ("pipelines/{id}", "patch", "write", "Update a pipeline"),
@@ -256,6 +265,14 @@ fn all_paths() -> Value {
         json!({"post": operation("signout", "auth", "Revoke the current session", false)}),
     );
     paths.insert(
+        "/auth/invitations/lookup".into(),
+        json!({"post": operation("lookupInvitation", "auth", "What an invitation is for", true)}),
+    );
+    paths.insert(
+        "/auth/invitations/accept".into(),
+        json!({"post": operation("acceptInvitation", "auth", "Join the workspace", true)}),
+    );
+    paths.insert(
         "/graphql".into(),
         json!({
             "get": operation("graphqlPlayground", "graphql", "GraphQL playground", false),
@@ -327,7 +344,7 @@ mod tests {
             assert!(paths.contains_key(&format!("/rest/{resource}/groupBy")));
         }
         // Every workspace route is described, and nothing that does not exist.
-        let router = include_str!("crm.rs");
+        let router = concat!(include_str!("crm.rs"), include_str!("members.rs"));
         let mut served: Vec<&str> = router
             .split('"')
             .filter(|s| s.starts_with("/rest/crm/") && !s.contains(' '))

@@ -4,7 +4,7 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import { Icon, type IconName } from "@/components/icons";
-import { Avatar, Button, IconButton, Spinner } from "@/components/ui";
+import { Alert, Avatar, Button, IconButton, Spinner } from "@/components/ui";
 import { CommandSearch } from "@/components/command-search";
 import { Notifications } from "@/components/notifications";
 import { RecordDialog } from "@/components/record-dialog";
@@ -228,14 +228,14 @@ function NavGroup({ name, folded, onFold, children }: { name: string; folded: bo
 }
 
 export function AppGate({ children }: { children: React.ReactNode }) {
-  const { session, loading } = useSession();
+  const { session, loading, error, refresh } = useSession();
   const router = useRouter();
 
   useEffect(() => {
-    if (!loading && !session) {
+    if (!loading && !session && !error) {
       router.replace("/signin");
     }
-  }, [loading, session, router]);
+  }, [loading, session, error, router]);
 
   if (loading) {
     return (
@@ -245,7 +245,14 @@ export function AppGate({ children }: { children: React.ReactNode }) {
     );
   }
 
-  if (!session) return null;
+  if (!session) {
+    return error ? (
+      <div className="loading-block" style={{ minHeight: "100vh", justifyContent: "center" }}>
+        <Alert tone="error">{error}</Alert>
+        <Button onClick={() => void refresh()}>Try again</Button>
+      </div>
+    ) : null;
+  }
 
   return <>{children}</>;
 }

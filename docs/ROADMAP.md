@@ -20,7 +20,7 @@ quality and merging; PyOutreach messages on contacts.
 | 3. Capture | Web forms with consent text and spam protection; lead scoring with visible reasons | Forms ask the consent authority, they do not become one |
 | 4. Mail and calendar | Connected mailboxes and calendars (OAuth), sending from a record, meeting sync, templates | Today mail and meetings are logged by hand or arrive from PyOutreach |
 | 5. Selling | Products, price books, quotes, sales orders; quotas and forecast categories | Invoicing and payment stay with accounting systems |
-| 6. Administration | Invitations, several workspaces per user, field-level and record-level permissions, audit log, page layouts | Invitations come first |
+| 6. Administration | Several workspaces per user, field-level and record-level permissions, audit log, page layouts | Invitations are done |
 | 7. Service | Cases with queues and response targets | |
 | 8. Assistance and mobile | Summaries, drafting and search in natural language through a provider the deployment chooses; installable mobile client | Off unless configured |
 

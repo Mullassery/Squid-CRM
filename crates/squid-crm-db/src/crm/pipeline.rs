@@ -114,14 +114,14 @@ fn check_stage(probability: i32, required: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Put a deal into a stage, above `before` or at the end, and renumber the
-/// stage. Fails with the fields the stage requires and the deal lacks.
-pub(crate) async fn place(
+/// Fail with the fields `stage` requires and a deal coming `from` another
+/// stage lacks. Holds the stage until the transaction ends.
+pub(crate) async fn check_required(
     tx: &mut Transaction<'_, Postgres>,
     schema: &str,
     deal: Uuid,
+    from: Option<Uuid>,
     stage: Uuid,
-    before: Option<Uuid>,
     fields: Option<&[Field]>,
 ) -> anyhow::Result<()> {
     // One move per stage at a time, so positions stay consistent.
@@ -132,16 +132,18 @@ pub(crate) async fn place(
     .fetch_optional(&mut **tx)
     .await?;
     let required = required.ok_or_else(|| not_found("No such stage"))?;
+    if from == Some(stage) || required.is_empty() {
+        return Ok(());
+    }
     let empty: Vec<String> = sqlx::query_scalar(&format!(
         "SELECT k FROM {schema}.opportunity t CROSS JOIN LATERAL (VALUES
             ('amount', t.amount->>'amountMicros'), ('closeDate', t.close_date::text),
             ('companyId', t.company_id::text), ('pointOfContactId', t.point_of_contact_id::text),
             ('ownerId', t.owner_id::text), ('lostReason', NULLIF(btrim(t.lost_reason), ''))) AS v(k, v)
-          WHERE t.id = $1 AND t.pipeline_stage_id IS DISTINCT FROM $3 AND v IS NULL AND k = ANY($2)"
+          WHERE t.id = $1 AND v IS NULL AND k = ANY($2)"
     ))
     .bind(deal)
     .bind(&required)
-    .bind(stage)
     .fetch_all(&mut **tx)
     .await?;
     if !empty.is_empty() {
@@ -154,6 +156,27 @@ pub(crate) async fn place(
             CrmError::MissingFields(empty.iter().map(|k| (k.clone(), label(k))).collect()).into(),
         );
     }
+    Ok(())
+}
+
+/// Put a deal into a stage, above `before` or at the end, and renumber the
+/// stage. Fails with the fields the stage requires and the deal lacks.
+pub(crate) async fn place(
+    tx: &mut Transaction<'_, Postgres>,
+    schema: &str,
+    deal: Uuid,
+    stage: Uuid,
+    before: Option<Uuid>,
+    fields: Option<&[Field]>,
+) -> anyhow::Result<()> {
+    let from: Option<Uuid> = sqlx::query_scalar(&format!(
+        "SELECT pipeline_stage_id FROM {schema}.opportunity WHERE id = $1"
+    ))
+    .bind(deal)
+    .fetch_optional(&mut **tx)
+    .await?
+    .flatten();
+    check_required(tx, schema, deal, from, stage, fields).await?;
     sqlx::query(&format!(
         "UPDATE {schema}.opportunity SET pipeline_stage_id = $2, updated_at = now()
           WHERE id = $1 AND pipeline_stage_id IS DISTINCT FROM $2"

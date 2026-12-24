@@ -41,6 +41,8 @@ pub enum CrmError {
     NotFound(String),
     #[error("{0}")]
     Conflict(String),
+    #[error("{0}")]
+    Forbidden(String),
     /// Fields the target stage needs and the opportunity does not have.
     /// as (key, label).
     #[error("This stage needs: {}", .0.iter().map(|f| f.1.as_str()).collect::<Vec<_>>().join(", "))]

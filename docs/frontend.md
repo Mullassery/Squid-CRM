@@ -146,8 +146,7 @@ E2E_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/squid_crm_test \
 
 ## Known gaps
 
-- Workspace invitations are not implemented by the API, so the members page can
-  only manage existing members.
+- Invitations are links an administrator passes on; the server sends no mail.
 - File listing is not exposed by the API; the files page shows uploads from the
   current session.
 - There is no workspace switcher: the API resolves a user to one workspace.

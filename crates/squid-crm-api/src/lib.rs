@@ -8,6 +8,7 @@ pub mod dsr;
 pub mod filtering;
 pub mod graphql;
 pub mod group_by;
+pub mod members;
 pub mod openapi;
 pub mod rate_limit;
 pub mod rest;
@@ -375,6 +376,7 @@ pub fn app(state: AppState) -> Router {
             post(graphql::graphql_handler).get(graphql::graphql_playground),
         )
         .merge(crm::routes())
+        .merge(members::routes())
         // Custom objects (/rest/<object>[/...]) are served by the fallback.
         // It must be registered before the layers below; axum only wraps
         // routes and fallbacks that already exist when `.layer` is called, so

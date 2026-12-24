@@ -16,6 +16,11 @@ export function proxy(request: NextRequest) {
     );
   }
 
+  // Signed in or not: the invitation may be for someone else.
+  if (pathname === "/invite") {
+    return NextResponse.next();
+  }
+
   if (!hasSession && !isAuthPage) {
     const url = new URL("/signin", request.url);
     url.searchParams.set("next", pathname);
