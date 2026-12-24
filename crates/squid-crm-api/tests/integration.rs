@@ -10,6 +10,7 @@ use axum::body::{to_bytes, Body};
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use axum::Router;
 use serde_json::{json, Value};
+use sqlx::Connection;
 use squid_crm_api::{app, AppState};
 use squid_crm_core::{Config, S3Config};
 use squid_crm_db::Db;
@@ -8832,4 +8833,33 @@ async fn restore_replay_erases_people_erased_after_the_backup() {
     )
     .await;
     assert_ne!(again.status, StatusCode::CREATED);
+}
+
+/// Core migrations replace the trigger functions every new workspace refers
+/// to, in a different order. Without a common lock, a server starting while
+/// someone signs up can deadlock with the signup.
+#[tokio::test]
+async fn signup_waits_for_running_core_migrations() {
+    let app = test_app().await;
+    let mut migration = sqlx::PgConnection::connect(&database_url())
+        .await
+        .expect("connect test db");
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(squid_crm_db::MIGRATION_LOCK)
+        .execute(&mut migration)
+        .await
+        .expect("take migration lock");
+
+    let email = unique_email("migration-lock");
+    let signup = signup_with_access(&app, &email);
+    tokio::pin!(signup);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), &mut signup)
+            .await
+            .is_err(),
+        "signup must not create a workspace while core migrations run"
+    );
+
+    migration.close().await.expect("release migration lock");
+    signup.await;
 }
