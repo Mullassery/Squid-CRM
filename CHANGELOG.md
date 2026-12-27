@@ -57,6 +57,8 @@ on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Web client: someone whose session was revoked or had expired got an empty page
   they could not leave. They get the sign-in page now, and if the server cannot
   be reached, a message and a retry.
+- Python client 0.4.2: package metadata names Georgi Mammen Mullassery as author
+  and links to the GitHub repository. The code is the same as in 0.4.1.
 - Python client 0.4.1: the README's `create_person` example works. The client's
   code is the same as in 0.4.0.
 

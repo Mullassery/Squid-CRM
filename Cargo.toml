@@ -13,7 +13,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "AGPL-3.0-only"
-authors = ["Squid-CRM contributors"]
+authors = ["Georgi Mammen Mullassery <mullassery@gmail.com>"]
 repository = "https://github.com/Mullassery/Squid-CRM"
 
 [workspace.dependencies]
