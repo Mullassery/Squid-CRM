@@ -6,18 +6,20 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "squid-crm"
-version = "0.4.1"
+version = "0.4.2"
 description = "Python client for the Squid-CRM REST and GraphQL APIs"
 readme = "python/README.md"
 requires-python = ">=3.9"
 license = "AGPL-3.0-only"
-authors = [{ name = "Squid-CRM contributors" }]
+authors = [{ name = "Georgi Mammen Mullassery", email = "mullassery@gmail.com" }]
 classifiers = [
   "Programming Language :: Python :: 3",
   "Operating System :: OS Independent",
 ]
 
 [project.urls]
+Homepage = "https://github.com/Mullassery/Squid-CRM"
+Issues = "https://github.com/Mullassery/Squid-CRM/issues"
 Repository = "https://github.com/Mullassery/Squid-CRM"
 
 [tool.setuptools.packages.find]

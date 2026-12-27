@@ -1,5 +1,11 @@
 {
   "name": "squid-crm-web",
+  "author": "Georgi Mammen Mullassery <mullassery@gmail.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Mullassery/Squid-CRM.git",
+    "directory": "apps/web"
+  },
   "version": "0.1.0",
   "private": true,
   "scripts": {
