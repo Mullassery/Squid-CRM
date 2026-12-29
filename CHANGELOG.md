@@ -27,7 +27,7 @@ on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `*.restored` webhooks carry the same CRM fields as `*.created`.
 
 **Before you upgrade:** webhooks on `*`, or that name these events, get more of
-them than before. PyCustomerHub 0.10.0 and older answers 400 to `*.restored`: those deliveries show as failed until it is updated.
+them than before. PyCustomerHub 0.11.0 and older answers 400 to `*.restored`: those deliveries show as failed until it is updated.
 
 ## [0.5.0] - 2026-12-29
 
