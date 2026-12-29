@@ -132,7 +132,7 @@ Each resource also supports:
 
 - `GET/PATCH/DELETE /rest/{resource}/{id}`
 - `PATCH /rest/{resource}/{id}/restore`
-- `GET /rest/{resource}/export` (CSV)
+- `GET /rest/{resource}/export` (CSV, every record)
 - `POST /rest/{resource}/import` (CSV, `text/csv` body)
 - `GET /rest/{resource}/groupBy`
 

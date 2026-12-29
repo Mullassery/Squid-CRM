@@ -1,7 +1,7 @@
 //! `/rest/crm/*`: timeline, pipelines, leads, record lists and views, reports
 //! and the PyOutreach message intake. See `docs/crm-api.md`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -22,19 +22,22 @@ use squid_crm_db::crm::outreach::{ExternalPerson, Ingested, MessageEvent};
 use squid_crm_db::crm::pipeline::{
     BoardQuery, MoveInput, PipelineInput, PipelinePatch, StageInput, StagePatch,
 };
-use squid_crm_db::crm::query::{RecordQuery, MAX_PAGE};
+use squid_crm_db::crm::query::RecordQuery;
 use squid_crm_db::crm::view::{ViewInput, ViewPatch};
 use squid_crm_db::crm::voxora::VoxoraCall;
 use squid_crm_db::crm::CrmError;
 use uuid::Uuid;
 
 use crate::graphql::has_permission;
-use crate::rest::{csv_response, emit_webhooks, require, require_capability, role_can, Capability};
+use crate::rest::{
+    csv_response, emit_webhooks, push_csv, require, require_capability, role_can, Capability,
+};
 use crate::AppState;
 
 const MAX_BULK: usize = 200;
 const MAX_IMPORT: usize = 2000;
-const MAX_EXPORT: i64 = 10_000;
+/// Records an export reads at a time.
+const EXPORT_PART: usize = 1000;
 
 pub(crate) enum Fail {
     App(AppError),
@@ -639,47 +642,23 @@ async fn export(
             _ => {}
         }
     }
-    let mut rows = vec![header];
-    query.limit = Some(MAX_PAGE);
-    let mut offset = 0;
-    // The engine takes 40 columns at a time.
-    let parts: Vec<Vec<String>> = query.columns.chunks(40).map(<[String]>::to_vec).collect();
-    loop {
-        query.offset = Some(offset);
-        let mut pages = Vec::new();
-        for part in &parts {
-            let part = RecordQuery {
-                columns: part.clone(),
-                group_by: None,
-                ..query.clone()
-            };
-            pages.push(
-                state
-                    .db
-                    .query_records(workspace, &object, &part, auth.user_id)
-                    .await?,
-            );
-        }
-        let total = pages.first().and_then(|p| p["total"].as_i64()).unwrap_or(0);
-        if total > MAX_EXPORT {
-            return Err(bad(format!(
-                "{total} records match; narrow the filter to {MAX_EXPORT} or fewer"
-            )));
-        }
-        let count = pages
-            .first()
-            .and_then(|p| p["records"].as_array())
-            .map_or(0, Vec::len);
-        let mut merged: BTreeMap<usize, Map<String, Value>> = BTreeMap::new();
-        for page in &pages {
-            for (index, record) in page["records"].as_array().into_iter().flatten().enumerate() {
-                merged
-                    .entry(index)
-                    .or_default()
-                    .extend(record.as_object().cloned().unwrap_or_default());
-            }
-        }
-        for record in merged.values() {
+    let mut csv = String::new();
+    push_csv(&mut csv, &header);
+    let ids = state
+        .db
+        .matching_ids(workspace, &object, &fields, &query, auth.user_id)
+        .await?;
+    // Without records, still check the columns.
+    let parts: Vec<&[Uuid]> = match ids.as_slice() {
+        [] => vec![&[]],
+        ids => ids.chunks(EXPORT_PART).collect(),
+    };
+    for part in parts {
+        let page = state
+            .db
+            .records_by_id(workspace, &object, &fields, &query.columns, part)
+            .await?;
+        for record in page["records"].as_array().into_iter().flatten() {
             let mut row = vec![record["id"].as_str().unwrap_or_default().to_string()];
             for field in &chosen {
                 let value = record.get(&field.key).unwrap_or(&Value::Null);
@@ -697,10 +676,7 @@ async fn export(
                     Kind::Relation => {
                         let id = value.as_str().unwrap_or_default();
                         let to = field.relation.as_deref().unwrap_or_default();
-                        let name = pages
-                            .iter()
-                            .find_map(|p| p["labels"][to][id].as_str())
-                            .unwrap_or_default();
+                        let name = page["labels"][to][id].as_str().unwrap_or_default();
                         row.push(id.to_string());
                         row.push(cell(name));
                     }
@@ -711,14 +687,10 @@ async fn export(
                     }),
                 }
             }
-            rows.push(row);
-        }
-        offset += MAX_PAGE;
-        if count == 0 || offset >= total {
-            break;
+            push_csv(&mut csv, &row);
         }
     }
-    Ok(csv_response(rows)?)
+    Ok(csv_response(csv))
 }
 
 #[derive(Deserialize)]

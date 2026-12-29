@@ -9,6 +9,7 @@ use std::cmp::Ordering;
 
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use squid_crm_core::{AppError, AppResult};
+use squid_crm_db::listing::{FilterOp, ListFilter};
 
 use crate::sorting::SortValue;
 
@@ -37,13 +38,48 @@ pub fn parse_generic_filter(raw: &str, allowed: &[&str]) -> AppResult<FilterNode
     Ok(expr)
 }
 
-pub fn references_prefix(node: &FilterNode, prefix: &str) -> bool {
-    match node {
-        FilterNode::And(items) | FilterNode::Or(items) => {
-            items.iter().any(|item| references_prefix(item, prefix))
+/// The same filter for a list that PostgreSQL filters. `matches` below does it
+/// for records that are already in memory; the two agree.
+impl From<FilterNode> for ListFilter {
+    fn from(node: FilterNode) -> Self {
+        let all = |items: Vec<FilterNode>| items.into_iter().map(Into::into).collect();
+        match node {
+            FilterNode::And(items) => Self::And(all(items)),
+            FilterNode::Or(items) => Self::Or(all(items)),
+            FilterNode::Not(item) => Self::Not(Box::new((*item).into())),
+            FilterNode::Leaf {
+                field,
+                operator,
+                values,
+            } => {
+                let op = match operator.as_str() {
+                    "is" => match values.first().map(|value| value.to_ascii_uppercase()) {
+                        Some(value) if value == "NULL" => FilterOp::IsNull,
+                        Some(value) if value == "NOT_NULL" => FilterOp::NotNull,
+                        _ => FilterOp::Never,
+                    },
+                    "eq" => FilterOp::Eq,
+                    "neq" => FilterOp::Neq,
+                    "in" => FilterOp::In,
+                    "contains" => FilterOp::Contains,
+                    "startsWith" => FilterOp::StartsWith,
+                    "endsWith" => FilterOp::EndsWith,
+                    "like" => FilterOp::Like,
+                    "ilike" => FilterOp::ILike,
+                    "gt" => FilterOp::Gt,
+                    "gte" => FilterOp::Gte,
+                    "lt" => FilterOp::Lt,
+                    "lte" => FilterOp::Lte,
+                    _ => FilterOp::Never,
+                };
+                Self::Leaf {
+                    field,
+                    op,
+                    values,
+                    or_empty: false,
+                }
+            }
         }
-        FilterNode::Not(item) => references_prefix(item, prefix),
-        FilterNode::Leaf { field, .. } => field.starts_with(prefix),
     }
 }
 

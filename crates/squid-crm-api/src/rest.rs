@@ -6,7 +6,7 @@
 //!   delete -> { data: { deletePerson: { id } } }
 //!   error  -> { statusCode, error, messages, code? }
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
@@ -17,23 +17,18 @@ use serde::Deserialize;
 use serde_json::json;
 use sha2::Sha256;
 use squid_crm_core::{
-    AppError, AppResult, Company, CreateCompanyInput, CreateNoteInput, CreateNoteTargetInput,
+    AppError, AppResult, CreateCompanyInput, CreateNoteInput, CreateNoteTargetInput,
     CreateOpportunityInput, CreatePersonInput, CreateTaskInput, CreateTaskTargetInput, DateOp,
-    FilterExpr, FindManyResponse, Note, NoteTarget, Opportunity, PageInfo, StringOp, Task,
-    TaskTarget, UpdateCompanyInput, UpdateNoteInput, UpdateNoteTargetInput, UpdateOpportunityInput,
-    UpdatePersonInput, UpdateTaskInput, UpdateTaskTargetInput, UuidOp, WebhookRecord,
+    FilterExpr, FindManyResponse, NoteTarget, PageInfo, StringOp, TaskTarget, UpdateCompanyInput,
+    UpdateNoteInput, UpdateNoteTargetInput, UpdateOpportunityInput, UpdatePersonInput,
+    UpdateTaskInput, UpdateTaskTargetInput, UuidOp, WebhookRecord,
 };
+use squid_crm_db::listing::{ListPage, ListQuery};
 use squid_crm_db::{OrderTerm, PersonColumn};
 use uuid::Uuid;
 
-use crate::filtering::{self, parse_generic_filter};
-use crate::graphql::{
-    sort_companies, sort_note_targets, sort_notes, sort_task_targets, sort_tasks,
-};
-use crate::sorting::{
-    company_value, note_target_value, note_value, opportunity_value, person_value,
-    task_target_value, task_value, SortTerm, SortValue,
-};
+use crate::filtering::{self, parse_generic_filter, FilterNode};
+use crate::sorting::SortTerm;
 use crate::{resolve_auth_with_policy, AppState};
 
 #[derive(Debug, Default, Deserialize)]
@@ -556,19 +551,22 @@ fn csv_escape(value: &str) -> String {
     }
 }
 
-pub(crate) fn csv_response(rows: Vec<Vec<String>>) -> AppResult<axum::response::Response> {
+/// Add a line to a CSV text.
+pub(crate) fn push_csv(csv: &mut String, row: &[String]) {
+    if !csv.is_empty() {
+        csv.push('\n');
+    }
+    for (index, value) in row.iter().enumerate() {
+        if index > 0 {
+            csv.push(',');
+        }
+        csv.push_str(&csv_escape(value));
+    }
+}
+
+pub(crate) fn csv_response(body: String) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let body = rows
-        .into_iter()
-        .map(|row| {
-            row.iter()
-                .map(|value| csv_escape(value))
-                .collect::<Vec<_>>()
-                .join(",")
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    Ok((
+    (
         [
             (axum::http::header::CONTENT_TYPE, "text/csv; charset=utf-8"),
             (
@@ -578,7 +576,7 @@ pub(crate) fn csv_response(rows: Vec<Vec<String>>) -> AppResult<axum::response::
         ],
         body,
     )
-        .into_response())
+        .into_response()
 }
 
 // ----- audiences /api/v1 (integration surface for the Voxora ecosystem) ----
@@ -616,7 +614,6 @@ pub struct ListAudiencesParams {
 
 const AUDIENCE_NAME_MAX: usize = 200;
 const AUDIENCE_DESCRIPTION_MAX: usize = 5_000;
-const AUDIENCE_EXPORT_MAX_PERSONS: usize = 10_000;
 
 async fn load_audience_for_workspace(
     state: &AppState,
@@ -630,40 +627,6 @@ async fn load_audience_for_workspace(
         .map_err(AppError::Internal)?
         .ok_or_else(|| AppError::NotFound("audience not found".to_string()))?;
     Ok(audience)
-}
-
-async fn materialize_audience_members(
-    state: &AppState,
-    workspace_id: uuid::Uuid,
-    audience: &squid_crm_core::AudienceRecord,
-) -> AppResult<(Vec<squid_crm_core::Person>, usize)> {
-    let mut members = Vec::new();
-    let mut offset = 0;
-    let page_size = 500usize;
-    while members.len() < AUDIENCE_EXPORT_MAX_PERSONS {
-        let page = state
-            .db
-            .list_persons_page(
-                workspace_id,
-                page_size as i64,
-                offset as i64,
-                None,
-                None,
-                &[],
-                Some(&audience.filter),
-            )
-            .await
-            .map_err(AppError::Internal)?;
-        offset += page.persons.len();
-        members.extend(page.persons);
-        if !page.has_next_page || offset >= AUDIENCE_EXPORT_MAX_PERSONS {
-            break;
-        }
-    }
-    if members.len() > AUDIENCE_EXPORT_MAX_PERSONS {
-        members.truncate(AUDIENCE_EXPORT_MAX_PERSONS);
-    }
-    Ok((members, offset))
 }
 
 fn validate_audience_input(name: &str, description: Option<&str>) -> AppResult<()> {
@@ -902,6 +865,25 @@ pub struct CreateAudienceExportInput {
     pub format: String,
 }
 
+const AUDIENCE_CSV_HEADER: &str = "id,createdAt,updatedAt,firstName,lastName,primaryEmail,jobTitle";
+
+fn audience_csv(person: squid_crm_core::Person) -> String {
+    let mut line = String::new();
+    push_csv(
+        &mut line,
+        &[
+            person.id.to_string(),
+            person.created_at.to_rfc3339(),
+            person.updated_at.to_rfc3339(),
+            person.name.first_name,
+            person.name.last_name,
+            person.emails.primary_email,
+            person.job_title.unwrap_or_default(),
+        ],
+    );
+    line
+}
+
 pub async fn create_audience_export(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -915,73 +897,58 @@ pub async fn create_audience_export(
         return Err(AppError::BadRequest("format is required".to_string()));
     }
 
-    let (members, _) = materialize_audience_members(&state, auth.workspace_id, &audience).await?;
+    if !matches!(format.as_str(), "json" | "jsonl" | "csv") {
+        return Err(AppError::BadRequest(format!(
+            "unsupported export format '{format}' (expected json, jsonl, or csv)"
+        )));
+    }
+
+    let mut members: Vec<(Uuid, String)> = Vec::new();
+    let mut unreadable = None;
+    state
+        .db
+        .export_people(auth.workspace_id, Some(&audience.filter), |person| {
+            let id = person.id;
+            let line = match format.as_str() {
+                "csv" => Ok(audience_csv(person)),
+                "jsonl" => serde_json::to_string(&person),
+                _ => serde_json::to_value(&person).map(|value| value.to_string()),
+            };
+            match line {
+                Ok(line) => members.push((id, line)),
+                Err(error) => unreadable = Some(error),
+            }
+        })
+        .await
+        .map_err(AppError::Internal)?;
+    if let Some(error) = unreadable {
+        return Err(AppError::Internal(error.into()));
+    }
     // Restricted (Art. 18) or objecting (Art. 21) people never leave in an
-    // export; the snapshot records how many were left out.
+    // export; the snapshot records how many were left out. Read last, so a
+    // restriction made while people were read counts too.
     let restricted = state
         .db
         .restricted_person_ids(auth.workspace_id)
         .await
         .map_err(AppError::Internal)?;
     let before = members.len();
-    let members: Vec<squid_crm_core::Person> = members
+    let lines: Vec<String> = members
         .into_iter()
-        .filter(|person| !restricted.contains(&person.id))
+        .filter(|(id, _)| !restricted.contains(id))
+        .map(|(_, line)| line)
         .collect();
-    let restricted_excluded = (before - members.len()).min(i32::MAX as usize) as i32;
-
+    let restricted_excluded = (before - lines.len()).min(i32::MAX as usize) as i32;
+    let row_count = lines.len().min(i32::MAX as usize) as i32;
     let content = match format.as_str() {
-        "json" | "jsonl" => {
-            let render = match format.as_str() {
-                "jsonl" => members
-                    .iter()
-                    .map(|person| {
-                        serde_json::to_string(person).map_err(|e| AppError::Internal(e.into()))
-                    })
-                    .collect::<Result<Vec<String>, AppError>>()?
-                    .join("\n"),
-                _ => serde_json::to_value(&members)
-                    .map_err(|e| AppError::Internal(e.into()))?
-                    .to_string(),
-            };
-            render
-        }
-        "csv" => {
-            let mut rows = vec![
-                "id,createdAt,updatedAt,firstName,lastName,primaryEmail,jobTitle"
-                    .split(',')
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>(),
-            ];
-            for person in &members {
-                rows.push(vec![
-                    person.id.to_string(),
-                    person.created_at.to_rfc3339(),
-                    person.updated_at.to_rfc3339(),
-                    person.name.first_name.clone(),
-                    person.name.last_name.clone(),
-                    person.emails.primary_email.clone(),
-                    person.job_title.clone().unwrap_or_default(),
-                ]);
-            }
-            rows.into_iter()
-                .map(|row| {
-                    row.iter()
-                        .map(|v| csv_escape(v))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        }
-        other => {
-            return Err(AppError::BadRequest(format!(
-                "unsupported export format '{other}' (expected json, jsonl, or csv)"
-            )))
-        }
+        "csv" => std::iter::once(AUDIENCE_CSV_HEADER.to_string())
+            .chain(lines)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        "jsonl" => lines.join("\n"),
+        _ => format!("[{}]", lines.join(",")),
     };
 
-    let row_count = members.len().min(i32::MAX as usize) as i32;
     let record = state
         .db
         .create_audience_export(
@@ -1068,33 +1035,31 @@ pub async fn export_people(
     headers: HeaderMap,
 ) -> AppResult<axum::response::Response> {
     let auth = require_capability(&state, &headers, Capability::Read).await?;
-    let page = state
+    let mut csv =
+        "id,createdAt,updatedAt,firstName,lastName,primaryEmail,jobTitle,companyId".to_string();
+    state
         .db
-        .list_persons_page(auth.workspace_id, 10_000, 0, None, None, &[], None)
+        .export_people(auth.workspace_id, None, |person| {
+            push_csv(
+                &mut csv,
+                &[
+                    person.id.to_string(),
+                    person.created_at.to_rfc3339(),
+                    person.updated_at.to_rfc3339(),
+                    person.name.first_name,
+                    person.name.last_name,
+                    person.emails.primary_email,
+                    person.job_title.unwrap_or_default(),
+                    person
+                        .company_id
+                        .map(|id| id.to_string())
+                        .unwrap_or_default(),
+                ],
+            );
+        })
         .await
         .map_err(AppError::Internal)?;
-    let mut rows = vec![
-        "id,createdAt,updatedAt,firstName,lastName,primaryEmail,jobTitle,companyId"
-            .split(',')
-            .map(ToString::to_string)
-            .collect::<Vec<_>>(),
-    ];
-    for person in page.persons {
-        rows.push(vec![
-            person.id.to_string(),
-            person.created_at.to_rfc3339(),
-            person.updated_at.to_rfc3339(),
-            person.name.first_name,
-            person.name.last_name,
-            person.emails.primary_email,
-            person.job_title.unwrap_or_default(),
-            person
-                .company_id
-                .map(|id| id.to_string())
-                .unwrap_or_default(),
-        ]);
-    }
-    csv_response(rows)
+    Ok(csv_response(csv))
 }
 
 fn parse_csv_line(line: &str) -> Vec<String> {
@@ -1348,31 +1313,27 @@ pub async fn export_companies(
     headers: HeaderMap,
 ) -> AppResult<axum::response::Response> {
     let auth = require_capability(&state, &headers, Capability::Read).await?;
-    let (companies, _) = state
+    let mut csv = "id,createdAt,updatedAt,name,accountOwnerId".to_string();
+    state
         .db
-        .list_companies(auth.workspace_id, 10_000, 0)
+        .export_companies(auth.workspace_id, |company| {
+            push_csv(
+                &mut csv,
+                &[
+                    company.id.to_string(),
+                    company.created_at.to_rfc3339(),
+                    company.updated_at.to_rfc3339(),
+                    company.name.unwrap_or_default(),
+                    company
+                        .account_owner_id
+                        .map(|id| id.to_string())
+                        .unwrap_or_default(),
+                ],
+            );
+        })
         .await
         .map_err(AppError::Internal)?;
-    let mut rows = vec![vec![
-        "id".to_string(),
-        "createdAt".to_string(),
-        "updatedAt".to_string(),
-        "name".to_string(),
-        "accountOwnerId".to_string(),
-    ]];
-    for company in companies {
-        rows.push(vec![
-            company.id.to_string(),
-            company.created_at.to_rfc3339(),
-            company.updated_at.to_rfc3339(),
-            company.name.unwrap_or_default(),
-            company
-                .account_owner_id
-                .map(|id| id.to_string())
-                .unwrap_or_default(),
-        ]);
-    }
-    csv_response(rows)
+    Ok(csv_response(csv))
 }
 
 pub async fn export_opportunities(
@@ -1380,38 +1341,32 @@ pub async fn export_opportunities(
     headers: HeaderMap,
 ) -> AppResult<axum::response::Response> {
     let auth = require_capability(&state, &headers, Capability::Read).await?;
-    let (opportunities, _) = state
+    let mut csv = "id,createdAt,updatedAt,name,stage,closeDate,companyId".to_string();
+    state
         .db
-        .list_opportunities(auth.workspace_id, 10_000, 0)
+        .export_opportunities(auth.workspace_id, |opportunity| {
+            push_csv(
+                &mut csv,
+                &[
+                    opportunity.id.to_string(),
+                    opportunity.created_at.to_rfc3339(),
+                    opportunity.updated_at.to_rfc3339(),
+                    opportunity.name.unwrap_or_default(),
+                    opportunity.stage.as_str().to_string(),
+                    opportunity
+                        .close_date
+                        .map(|date| date.to_rfc3339())
+                        .unwrap_or_default(),
+                    opportunity
+                        .company_id
+                        .map(|id| id.to_string())
+                        .unwrap_or_default(),
+                ],
+            );
+        })
         .await
         .map_err(AppError::Internal)?;
-    let mut rows = vec![vec![
-        "id".to_string(),
-        "createdAt".to_string(),
-        "updatedAt".to_string(),
-        "name".to_string(),
-        "stage".to_string(),
-        "closeDate".to_string(),
-        "companyId".to_string(),
-    ]];
-    for opportunity in opportunities {
-        rows.push(vec![
-            opportunity.id.to_string(),
-            opportunity.created_at.to_rfc3339(),
-            opportunity.updated_at.to_rfc3339(),
-            opportunity.name.unwrap_or_default(),
-            opportunity.stage.as_str().to_string(),
-            opportunity
-                .close_date
-                .map(|date| date.to_rfc3339())
-                .unwrap_or_default(),
-            opportunity
-                .company_id
-                .map(|id| id.to_string())
-                .unwrap_or_default(),
-        ]);
-    }
-    csv_response(rows)
+    Ok(csv_response(csv))
 }
 
 pub async fn export_tasks(
@@ -1419,38 +1374,32 @@ pub async fn export_tasks(
     headers: HeaderMap,
 ) -> AppResult<axum::response::Response> {
     let auth = require_capability(&state, &headers, Capability::Read).await?;
-    let (tasks, _) = state
+    let mut csv = "id,createdAt,updatedAt,title,status,dueAt,assigneeId".to_string();
+    state
         .db
-        .list_tasks(auth.workspace_id, 10_000, 0)
+        .export_tasks(auth.workspace_id, |task| {
+            push_csv(
+                &mut csv,
+                &[
+                    task.id.to_string(),
+                    task.created_at.to_rfc3339(),
+                    task.updated_at.to_rfc3339(),
+                    task.title.unwrap_or_default(),
+                    task.status
+                        .map(|status| status.as_str().to_string())
+                        .unwrap_or_default(),
+                    task.due_at
+                        .map(|date| date.to_rfc3339())
+                        .unwrap_or_default(),
+                    task.assignee_id
+                        .map(|id| id.to_string())
+                        .unwrap_or_default(),
+                ],
+            );
+        })
         .await
         .map_err(AppError::Internal)?;
-    let mut rows = vec![vec![
-        "id".to_string(),
-        "createdAt".to_string(),
-        "updatedAt".to_string(),
-        "title".to_string(),
-        "status".to_string(),
-        "dueAt".to_string(),
-        "assigneeId".to_string(),
-    ]];
-    for task in tasks {
-        rows.push(vec![
-            task.id.to_string(),
-            task.created_at.to_rfc3339(),
-            task.updated_at.to_rfc3339(),
-            task.title.unwrap_or_default(),
-            task.status
-                .map(|status| status.as_str().to_string())
-                .unwrap_or_default(),
-            task.due_at
-                .map(|date| date.to_rfc3339())
-                .unwrap_or_default(),
-            task.assignee_id
-                .map(|id| id.to_string())
-                .unwrap_or_default(),
-        ]);
-    }
-    csv_response(rows)
+    Ok(csv_response(csv))
 }
 
 pub async fn export_notes(
@@ -1458,26 +1407,23 @@ pub async fn export_notes(
     headers: HeaderMap,
 ) -> AppResult<axum::response::Response> {
     let auth = require_capability(&state, &headers, Capability::Read).await?;
-    let (notes, _) = state
+    let mut csv = "id,createdAt,updatedAt,title".to_string();
+    state
         .db
-        .list_notes(auth.workspace_id, 10_000, 0)
+        .export_notes(auth.workspace_id, |note| {
+            push_csv(
+                &mut csv,
+                &[
+                    note.id.to_string(),
+                    note.created_at.to_rfc3339(),
+                    note.updated_at.to_rfc3339(),
+                    note.title.unwrap_or_default(),
+                ],
+            );
+        })
         .await
         .map_err(AppError::Internal)?;
-    let mut rows = vec![vec![
-        "id".to_string(),
-        "createdAt".to_string(),
-        "updatedAt".to_string(),
-        "title".to_string(),
-    ]];
-    for note in notes {
-        rows.push(vec![
-            note.id.to_string(),
-            note.created_at.to_rfc3339(),
-            note.updated_at.to_rfc3339(),
-            note.title.unwrap_or_default(),
-        ]);
-    }
-    csv_response(rows)
+    Ok(csv_response(csv))
 }
 
 pub async fn get_person(
@@ -1629,6 +1575,36 @@ pub async fn restore_person(
     Ok(Json(body))
 }
 
+fn list_query(
+    state: &AppState,
+    filter: Option<FilterNode>,
+    order: Vec<SortTerm>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+    starting_after: Option<&str>,
+    ending_before: Option<&str>,
+) -> AppResult<ListQuery> {
+    Ok(ListQuery {
+        filter: filter.map(Into::into),
+        order: order.into_iter().map(Into::into).collect(),
+        limit: limit.unwrap_or(20).clamp(1, state.config.max_page_size),
+        offset: offset.unwrap_or(0).max(0),
+        after: starting_after.map(decode_cursor).transpose()?,
+        before: ending_before.map(decode_cursor).transpose()?,
+        after_replaces_offset: true,
+        end_past_last: false,
+    })
+}
+
+pub(crate) fn page_info<T>(page: &ListPage<T>) -> PageInfo {
+    PageInfo {
+        has_next_page: page.has_next,
+        has_previous_page: page.has_previous,
+        start_cursor: page.start.map(encode_cursor),
+        end_cursor: page.end.map(encode_cursor),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ListCompaniesParams {
     pub limit: Option<i64>,
@@ -1692,77 +1668,29 @@ pub async fn list_companies(
         ],
     )?;
 
-    let limit = params
-        .limit
-        .unwrap_or(20)
-        .clamp(1, state.config.max_page_size);
-    let mut offset = params.offset.unwrap_or(0).max(0);
-    let starting_after = params
-        .starting_after
-        .as_deref()
-        .map(decode_cursor)
-        .transpose()?;
-    let ending_before = params
-        .ending_before
-        .as_deref()
-        .map(decode_cursor)
-        .transpose()?;
-
-    let (mut companies, _) = state
+    let query = list_query(
+        &state,
+        filter,
+        order,
+        params.limit,
+        params.offset,
+        params.starting_after.as_deref(),
+        params.ending_before.as_deref(),
+    )?;
+    let page = state
         .db
-        .list_companies(auth.workspace_id, 10_000, 0)
+        .companies_page(auth.workspace_id, &query)
         .await
         .map_err(AppError::Internal)?;
-    if let Some(filter) = &filter {
-        companies
-            .retain(|company| filtering::matches(filter, &|field| company_value(company, field)));
-    }
-    let total = companies.len() as i64;
-    if order
-        .iter()
-        .any(|term| term.field.starts_with("accountOwner."))
-    {
-        let members = workspace_member_map(&state, auth.workspace_id).await?;
-        crate::sorting::sort_records(&mut companies, &order, |company, field| {
-            crate::sorting::company_related_value(company, field, &members)
-        });
-    } else {
-        sort_companies(&mut companies, &order);
-    }
 
-    if let Some(after) = starting_after {
-        if let Some(index) = companies.iter().position(|company| company.id == after) {
-            companies.drain(..=index);
-            offset = 0;
-        }
-    }
-    if let Some(before) = ending_before {
-        if let Some(index) = companies.iter().position(|company| company.id == before) {
-            companies.truncate(index);
-        }
-    }
-
-    let start = (offset as usize).min(companies.len());
-    let end = (start + limit as usize).min(companies.len());
-    let has_next_page = end < companies.len();
-    let has_previous_page = start > 0 || starting_after.is_some();
-    let page: Vec<Company> = companies[start..end].to_vec();
-
-    let start_cursor = page.first().map(|company| encode_cursor(company.id));
-    let end_cursor = page.last().map(|company| encode_cursor(company.id));
-
+    let page_info = page_info(&page);
     let mut data = BTreeMap::new();
-    data.insert("companies".to_string(), page);
+    data.insert("companies".to_string(), page.rows);
 
     let mut body = serde_json::to_value(FindManyResponse {
         data,
-        total_count: total.max(0) as u64,
-        page_info: PageInfo {
-            has_next_page,
-            has_previous_page,
-            start_cursor,
-            end_cursor,
-        },
+        total_count: page.total.max(0) as u64,
+        page_info,
     })
     .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
     params.shape.project_array(
@@ -2012,110 +1940,29 @@ pub async fn list_opportunities(
         ],
     )?;
 
-    let limit = params
-        .limit
-        .unwrap_or(20)
-        .clamp(1, state.config.max_page_size);
-    let mut offset = params.offset.unwrap_or(0).max(0);
-    let starting_after = params
-        .starting_after
-        .as_deref()
-        .map(decode_cursor)
-        .transpose()?;
-    let ending_before = params
-        .ending_before
-        .as_deref()
-        .map(decode_cursor)
-        .transpose()?;
-
-    let (mut opportunities, _) = state
+    let query = list_query(
+        &state,
+        filter,
+        order,
+        params.limit,
+        params.offset,
+        params.starting_after.as_deref(),
+        params.ending_before.as_deref(),
+    )?;
+    let page = state
         .db
-        .list_opportunities(auth.workspace_id, 10_000, 0)
+        .opportunities_page(auth.workspace_id, &query)
         .await
         .map_err(AppError::Internal)?;
-    let needs_companies = filter
-        .as_ref()
-        .is_some_and(|filter| filtering::references_prefix(filter, "company."))
-        || order.iter().any(|term| {
-            term.field.starts_with("company.") || term.field.starts_with("pointOfContact.")
-        });
-    let companies: HashMap<Uuid, Company> = if needs_companies {
-        let (companies, _) = state
-            .db
-            .list_companies(auth.workspace_id, 10_000, 0)
-            .await
-            .map_err(AppError::Internal)?;
-        companies
-            .into_iter()
-            .map(|company| (company.id, company))
-            .collect()
-    } else {
-        HashMap::new()
-    };
-    let needs_people = filter
-        .as_ref()
-        .is_some_and(|filter| filtering::references_prefix(filter, "pointOfContact."))
-        || order
-            .iter()
-            .any(|term| term.field.starts_with("pointOfContact."));
-    let people: HashMap<Uuid, squid_crm_core::Person> = if needs_people {
-        state
-            .db
-            .list_persons_page(auth.workspace_id, 10_000, 0, None, None, &[], None)
-            .await
-            .map_err(AppError::Internal)?
-            .persons
-            .into_iter()
-            .map(|person| (person.id, person))
-            .collect()
-    } else {
-        HashMap::new()
-    };
-    if let Some(filter) = &filter {
-        opportunities.retain(|opportunity| {
-            filtering::matches(filter, &|field| {
-                opportunity_relation_value(opportunity, field, &companies, &people)
-            })
-        });
-    }
-    let total = opportunities.len() as i64;
-    crate::sorting::sort_records(&mut opportunities, &order, |opportunity, field| {
-        opportunity_relation_value(opportunity, field, &companies, &people)
-    });
 
-    if let Some(after) = starting_after {
-        if let Some(index) = opportunities.iter().position(|row| row.id == after) {
-            opportunities.drain(..=index);
-            offset = 0;
-        }
-    }
-    if let Some(before) = ending_before {
-        if let Some(index) = opportunities.iter().position(|row| row.id == before) {
-            opportunities.truncate(index);
-        }
-    }
-
-    let start = (offset as usize).min(opportunities.len());
-    let end = (start + limit as usize).min(opportunities.len());
-    let has_next_page = end < opportunities.len();
-    let has_previous_page = start > 0 || starting_after.is_some();
-    let page: Vec<Opportunity> = opportunities[start..end].to_vec();
-
-    let start_cursor = page.first().map(|row| encode_cursor(row.id));
-    let end_cursor = page.last().map(|row| encode_cursor(row.id));
-
+    let page_info = page_info(&page);
     let mut data = BTreeMap::new();
-    data.insert("opportunities".to_string(), page);
+    data.insert("opportunities".to_string(), page.rows);
 
     let mut body = serde_json::to_value(FindManyResponse {
         data,
-        total_count: total.max(0) as u64,
-        page_info: PageInfo {
-            has_next_page,
-            has_previous_page,
-            start_cursor,
-            end_cursor,
-        },
+        total_count: page.total.max(0) as u64,
+        page_info,
     })
     .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
     params.shape.project_array(
@@ -2330,69 +2177,28 @@ pub async fn list_tasks(
         ],
     )?;
 
-    let limit = params
-        .limit
-        .unwrap_or(20)
-        .clamp(1, state.config.max_page_size);
-    let mut offset = params.offset.unwrap_or(0).max(0);
-    let starting_after = params
-        .starting_after
-        .as_deref()
-        .map(decode_cursor)
-        .transpose()?;
-    let ending_before = params
-        .ending_before
-        .as_deref()
-        .map(decode_cursor)
-        .transpose()?;
-
-    let (mut tasks, _) = state
+    let query = list_query(
+        &state,
+        filter,
+        order,
+        params.limit,
+        params.offset,
+        params.starting_after.as_deref(),
+        params.ending_before.as_deref(),
+    )?;
+    let page = state
         .db
-        .list_tasks(auth.workspace_id, 10_000, 0)
+        .tasks_page(auth.workspace_id, &query)
         .await
         .map_err(AppError::Internal)?;
-    if let Some(filter) = &filter {
-        tasks.retain(|task| filtering::matches(filter, &|field| task_value(task, field)));
-    }
-    let total = tasks.len() as i64;
-    if order.iter().any(|term| term.field.starts_with("assignee.")) {
-        let members = workspace_member_map(&state, auth.workspace_id).await?;
-        crate::sorting::sort_records(&mut tasks, &order, |task, field| {
-            crate::sorting::task_related_value(task, field, &members)
-        });
-    } else {
-        sort_tasks(&mut tasks, &order);
-    }
-    if let Some(after) = starting_after {
-        if let Some(index) = tasks.iter().position(|row| row.id == after) {
-            tasks.drain(..=index);
-            offset = 0;
-        }
-    }
-    if let Some(before) = ending_before {
-        if let Some(index) = tasks.iter().position(|row| row.id == before) {
-            tasks.truncate(index);
-        }
-    }
-    let start = (offset as usize).min(tasks.len());
-    let end = (start + limit as usize).min(tasks.len());
-    let has_next_page = end < tasks.len();
-    let has_previous_page = start > 0 || starting_after.is_some();
-    let page: Vec<Task> = tasks[start..end].to_vec();
-    let start_cursor = page.first().map(|row| encode_cursor(row.id));
-    let end_cursor = page.last().map(|row| encode_cursor(row.id));
 
+    let page_info = page_info(&page);
     let mut data = BTreeMap::new();
-    data.insert("tasks".to_string(), page);
+    data.insert("tasks".to_string(), page.rows);
     let mut body = serde_json::to_value(FindManyResponse {
         data,
-        total_count: total.max(0) as u64,
-        page_info: PageInfo {
-            has_next_page,
-            has_previous_page,
-            start_cursor,
-            end_cursor,
-        },
+        total_count: page.total.max(0) as u64,
+        page_info,
     })
     .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
     params
@@ -2576,62 +2382,28 @@ pub async fn list_notes(
         ],
     )?;
 
-    let limit = params
-        .limit
-        .unwrap_or(20)
-        .clamp(1, state.config.max_page_size);
-    let mut offset = params.offset.unwrap_or(0).max(0);
-    let starting_after = params
-        .starting_after
-        .as_deref()
-        .map(decode_cursor)
-        .transpose()?;
-    let ending_before = params
-        .ending_before
-        .as_deref()
-        .map(decode_cursor)
-        .transpose()?;
-
-    let (mut notes, _) = state
+    let query = list_query(
+        &state,
+        filter,
+        order,
+        params.limit,
+        params.offset,
+        params.starting_after.as_deref(),
+        params.ending_before.as_deref(),
+    )?;
+    let page = state
         .db
-        .list_notes(auth.workspace_id, 10_000, 0)
+        .notes_page(auth.workspace_id, &query)
         .await
         .map_err(AppError::Internal)?;
-    if let Some(filter) = &filter {
-        notes.retain(|note| filtering::matches(filter, &|field| note_value(note, field)));
-    }
-    let total = notes.len() as i64;
-    sort_notes(&mut notes, &order);
-    if let Some(after) = starting_after {
-        if let Some(index) = notes.iter().position(|row| row.id == after) {
-            notes.drain(..=index);
-            offset = 0;
-        }
-    }
-    if let Some(before) = ending_before {
-        if let Some(index) = notes.iter().position(|row| row.id == before) {
-            notes.truncate(index);
-        }
-    }
-    let start = (offset as usize).min(notes.len());
-    let end = (start + limit as usize).min(notes.len());
-    let has_next_page = end < notes.len();
-    let has_previous_page = start > 0 || starting_after.is_some();
-    let page: Vec<Note> = notes[start..end].to_vec();
-    let start_cursor = page.first().map(|row| encode_cursor(row.id));
-    let end_cursor = page.last().map(|row| encode_cursor(row.id));
 
+    let page_info = page_info(&page);
     let mut data = BTreeMap::new();
-    data.insert("notes".to_string(), page);
+    data.insert("notes".to_string(), page.rows);
     let mut body = serde_json::to_value(FindManyResponse {
         data,
-        total_count: total.max(0) as u64,
-        page_info: PageInfo {
-            has_next_page,
-            has_previous_page,
-            start_cursor,
-            end_cursor,
-        },
+        total_count: page.total.max(0) as u64,
+        page_info,
     })
     .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
     params
@@ -2777,44 +2549,6 @@ pub async fn restore_note(
     Ok(Json(body))
 }
 
-fn list_target_page<T: Clone>(
-    mut rows: Vec<T>,
-    limit: i64,
-    offset: i64,
-    starting_after: Option<Uuid>,
-    ending_before: Option<Uuid>,
-    id_of: impl Fn(&T) -> Uuid,
-) -> (Vec<T>, PageInfo) {
-    let mut offset = offset;
-    if let Some(after) = starting_after {
-        if let Some(index) = rows.iter().position(|row| id_of(row) == after) {
-            rows.drain(..=index);
-            offset = 0;
-        }
-    }
-    if let Some(before) = ending_before {
-        if let Some(index) = rows.iter().position(|row| id_of(row) == before) {
-            rows.truncate(index);
-        }
-    }
-    let start = (offset as usize).min(rows.len());
-    let end = (start + limit as usize).min(rows.len());
-    let start_cursor = rows.get(start).map(|row| encode_cursor(id_of(row)));
-    let end_cursor = rows
-        .get(end.saturating_sub(1))
-        .map(|row| encode_cursor(id_of(row)));
-    let page = rows[start..end].to_vec();
-    (
-        page,
-        PageInfo {
-            has_next_page: end < rows.len(),
-            has_previous_page: start > 0 || starting_after.is_some(),
-            start_cursor,
-            end_cursor,
-        },
-    )
-}
-
 pub async fn list_task_targets(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2870,95 +2604,28 @@ pub async fn list_task_targets(
             "targetPerson.emails.primaryEmail",
         ],
     )?;
-    let limit = params
-        .limit
-        .unwrap_or(20)
-        .clamp(1, state.config.max_page_size);
-    let starting_after = params
-        .starting_after
-        .as_deref()
-        .map(decode_cursor)
-        .transpose()?;
-    let ending_before = params
-        .ending_before
-        .as_deref()
-        .map(decode_cursor)
-        .transpose()?;
-    let mut targets = state
+    let mut query = list_query(
+        &state,
+        filter,
+        order,
+        params.limit,
+        params.offset,
+        params.starting_after.as_deref(),
+        params.ending_before.as_deref(),
+    )?;
+    query.end_past_last = true;
+    let page = state
         .db
-        .list_task_targets(auth.workspace_id, None, None, None, None)
+        .task_targets_page(auth.workspace_id, &query)
         .await
         .map_err(AppError::Internal)?;
-    if let Some(filter) = &filter {
-        targets
-            .retain(|target| filtering::matches(filter, &|field| task_target_value(target, field)));
-    }
-    if order.iter().any(|term| {
-        term.field.starts_with("task.")
-            || term.field.starts_with("targetCompany.")
-            || term.field.starts_with("targetOpportunity.")
-            || term.field.starts_with("targetPerson.")
-    }) {
-        let (tasks, _) = state
-            .db
-            .list_tasks(auth.workspace_id, 10_000, 0)
-            .await
-            .map_err(AppError::Internal)?;
-        let tasks: HashMap<Uuid, Task> = tasks.into_iter().map(|task| (task.id, task)).collect();
-        let (companies, _) = state
-            .db
-            .list_companies(auth.workspace_id, 10_000, 0)
-            .await
-            .map_err(AppError::Internal)?;
-        let companies: HashMap<Uuid, Company> = companies
-            .into_iter()
-            .map(|company| (company.id, company))
-            .collect();
-        let (opportunities, _) = state
-            .db
-            .list_opportunities(auth.workspace_id, 10_000, 0)
-            .await
-            .map_err(AppError::Internal)?;
-        let opportunities: HashMap<Uuid, Opportunity> = opportunities
-            .into_iter()
-            .map(|opportunity| (opportunity.id, opportunity))
-            .collect();
-        let people: HashMap<Uuid, squid_crm_core::Person> = state
-            .db
-            .list_persons_page(auth.workspace_id, 10_000, 0, None, None, &[], None)
-            .await
-            .map_err(AppError::Internal)?
-            .persons
-            .into_iter()
-            .map(|person| (person.id, person))
-            .collect();
-        crate::sorting::sort_records(&mut targets, &order, |target, field| {
-            crate::sorting::task_target_related_value(
-                target,
-                field,
-                &tasks,
-                &companies,
-                &opportunities,
-                &people,
-            )
-        });
-    } else {
-        sort_task_targets(&mut targets, &order);
-    }
-    let total = targets.len() as i64;
-    let (page, page_info) = list_target_page(
-        targets,
-        limit,
-        params.offset.unwrap_or(0).max(0),
-        starting_after,
-        ending_before,
-        |target| target.id,
-    );
+
+    let page_info = page_info(&page);
     let mut data = BTreeMap::new();
-    data.insert("taskTargets".to_string(), page);
+    data.insert("taskTargets".to_string(), page.rows);
     Ok(Json(FindManyResponse {
         data,
-        total_count: total.max(0) as u64,
+        total_count: page.total.max(0) as u64,
         page_info,
     }))
 }
@@ -3118,95 +2785,28 @@ pub async fn list_note_targets(
             "targetPerson.emails.primaryEmail",
         ],
     )?;
-    let limit = params
-        .limit
-        .unwrap_or(20)
-        .clamp(1, state.config.max_page_size);
-    let starting_after = params
-        .starting_after
-        .as_deref()
-        .map(decode_cursor)
-        .transpose()?;
-    let ending_before = params
-        .ending_before
-        .as_deref()
-        .map(decode_cursor)
-        .transpose()?;
-    let mut targets = state
+    let mut query = list_query(
+        &state,
+        filter,
+        order,
+        params.limit,
+        params.offset,
+        params.starting_after.as_deref(),
+        params.ending_before.as_deref(),
+    )?;
+    query.end_past_last = true;
+    let page = state
         .db
-        .list_note_targets(auth.workspace_id, None, None, None, None)
+        .note_targets_page(auth.workspace_id, &query)
         .await
         .map_err(AppError::Internal)?;
-    if let Some(filter) = &filter {
-        targets
-            .retain(|target| filtering::matches(filter, &|field| note_target_value(target, field)));
-    }
-    if order.iter().any(|term| {
-        term.field.starts_with("note.")
-            || term.field.starts_with("targetCompany.")
-            || term.field.starts_with("targetOpportunity.")
-            || term.field.starts_with("targetPerson.")
-    }) {
-        let (notes, _) = state
-            .db
-            .list_notes(auth.workspace_id, 10_000, 0)
-            .await
-            .map_err(AppError::Internal)?;
-        let notes: HashMap<Uuid, Note> = notes.into_iter().map(|note| (note.id, note)).collect();
-        let (companies, _) = state
-            .db
-            .list_companies(auth.workspace_id, 10_000, 0)
-            .await
-            .map_err(AppError::Internal)?;
-        let companies: HashMap<Uuid, Company> = companies
-            .into_iter()
-            .map(|company| (company.id, company))
-            .collect();
-        let (opportunities, _) = state
-            .db
-            .list_opportunities(auth.workspace_id, 10_000, 0)
-            .await
-            .map_err(AppError::Internal)?;
-        let opportunities: HashMap<Uuid, Opportunity> = opportunities
-            .into_iter()
-            .map(|opportunity| (opportunity.id, opportunity))
-            .collect();
-        let people: HashMap<Uuid, squid_crm_core::Person> = state
-            .db
-            .list_persons_page(auth.workspace_id, 10_000, 0, None, None, &[], None)
-            .await
-            .map_err(AppError::Internal)?
-            .persons
-            .into_iter()
-            .map(|person| (person.id, person))
-            .collect();
-        crate::sorting::sort_records(&mut targets, &order, |target, field| {
-            crate::sorting::note_target_related_value(
-                target,
-                field,
-                &notes,
-                &companies,
-                &opportunities,
-                &people,
-            )
-        });
-    } else {
-        sort_note_targets(&mut targets, &order);
-    }
-    let total = targets.len() as i64;
-    let (page, page_info) = list_target_page(
-        targets,
-        limit,
-        params.offset.unwrap_or(0).max(0),
-        starting_after,
-        ending_before,
-        |target| target.id,
-    );
+
+    let page_info = page_info(&page);
     let mut data = BTreeMap::new();
-    data.insert("noteTargets".to_string(), page);
+    data.insert("noteTargets".to_string(), page.rows);
     Ok(Json(FindManyResponse {
         data,
-        total_count: total.max(0) as u64,
+        total_count: page.total.max(0) as u64,
         page_info,
     }))
 }
@@ -3454,22 +3054,6 @@ fn parse_generic_order_by(raw: Option<&str>, allowed: &[&str]) -> AppResult<Vec<
         terms.push(term);
     }
     Ok(terms)
-}
-
-/// Parse the REST filter mini-language, e.g.
-/// `createdAt[gte]:"2024-01-01",name.firstName[startsWith]:A`.
-async fn workspace_member_map(
-    state: &AppState,
-    workspace_id: Uuid,
-) -> AppResult<HashMap<Uuid, (squid_crm_core::WorkspaceMember, squid_crm_core::User)>> {
-    Ok(state
-        .db
-        .list_workspace_members_with_users(workspace_id)
-        .await
-        .map_err(|e| AppError::Internal(e.into()))?
-        .into_iter()
-        .map(|(member, user)| (member.user_id, (member, user)))
-        .collect())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -4504,23 +4088,8 @@ pub async fn custom_rest_fallback(
     }
 }
 
-fn opportunity_relation_value(
-    opportunity: &Opportunity,
-    field: &str,
-    companies: &HashMap<Uuid, Company>,
-    people: &HashMap<Uuid, squid_crm_core::Person>,
-) -> Option<SortValue> {
-    if let Some(rest) = field.strip_prefix("company.") {
-        let company = companies.get(&opportunity.company_id?)?;
-        return company_value(company, rest);
-    }
-    if let Some(rest) = field.strip_prefix("pointOfContact.") {
-        let person = people.get(&opportunity.point_of_contact_id?)?;
-        return person_value(person, rest);
-    }
-    opportunity_value(opportunity, field)
-}
-
+/// Parse the REST filter mini-language, e.g.
+/// `createdAt[gte]:"2024-01-01",name.firstName[startsWith]:A`.
 fn parse_filter(raw: &str) -> AppResult<FilterExpr> {
     let mut parser = FilterParser::new(raw);
     let expr = parser.parse_list(')')?;
@@ -5030,82 +4599,120 @@ pub struct GroupByParams {
     pub view_id: Option<String>,
 }
 
-async fn group_by_response(
-    state: &AppState,
-    workspace_id: Uuid,
-    params: &GroupByParams,
-    object_name: &str,
-    allowed: &[&str],
-    mut records: Vec<serde_json::Value>,
-) -> AppResult<Json<serde_json::Value>> {
-    let mut request = crate::group_by::parse_request(
-        params.group_by.as_deref(),
-        params.aggregate.as_deref(),
-        params.include_records_sample,
-        params.order_by_for_records.as_deref(),
-        params.limit,
-        params.offset_for_records,
-        allowed,
-    )?;
-    let date_fields = crate::group_by::date_field_set();
+/// A `groupBy` request, and the records seen so far that belong in its groups.
+struct Grouping {
+    request: crate::group_by::GroupByRequest,
+    filter: Option<filtering::FilterNode>,
+    view_filter: Option<filtering::FilterNode>,
+    date_fields: std::collections::HashSet<&'static str>,
+    records: Vec<serde_json::Value>,
+    failed: Option<serde_json::Error>,
+}
 
-    if let Some(raw) = params.filter.as_deref() {
-        let filter = parse_generic_filter(raw, allowed)?;
-        records
-            .retain(|record| filtering::matches(&filter, &|field| group_by_value(record, field)));
-    }
-
-    if let Some(view_id) = params
-        .view_id
-        .as_deref()
-        .and_then(|id| Uuid::parse_str(id).ok())
-    {
-        if let Some(view) = state
-            .db
-            .get_view(workspace_id, view_id)
-            .await
-            .map_err(AppError::Internal)?
+impl Grouping {
+    async fn new(
+        state: &AppState,
+        workspace_id: Uuid,
+        params: &GroupByParams,
+        allowed: &[&str],
+    ) -> AppResult<Self> {
+        let mut request = crate::group_by::parse_request(
+            params.group_by.as_deref(),
+            params.aggregate.as_deref(),
+            params.include_records_sample,
+            params.order_by_for_records.as_deref(),
+            params.limit,
+            params.offset_for_records,
+            allowed,
+        )?;
+        let filter = params
+            .filter
+            .as_deref()
+            .map(|raw| parse_generic_filter(raw, allowed))
+            .transpose()?;
+        let mut view_filter = None;
+        if let Some(view_id) = params
+            .view_id
+            .as_deref()
+            .and_then(|id| Uuid::parse_str(id).ok())
         {
-            let fields = state
+            if let Some(view) = state
                 .db
-                .list_fields(workspace_id, None)
+                .get_view(workspace_id, view_id)
                 .await
-                .map_err(AppError::Internal)?;
-            let field_names: std::collections::HashMap<Uuid, String> = fields
-                .into_iter()
-                .filter(|field| field.object_metadata_id == view.object_metadata_id)
-                .map(|field| (field.id, field.name))
-                .collect();
-            if let Some(node) = crate::group_by::view_filter_node(&view, &field_names) {
-                records.retain(|record| crate::group_by::matches(&node, record, &date_fields));
-            }
-            if params.order_by_for_records.is_none() {
-                request.order_by_for_records = view
-                    .view_sorts
-                    .iter()
-                    .filter_map(|sort| {
-                        let name = field_names.get(&sort.field_metadata_id)?;
-                        let field = match &sort.sub_field_name {
-                            Some(sub_field) => format!("{name}.{sub_field}"),
-                            None => name.clone(),
-                        };
-                        Some(crate::group_by::SortTerm {
-                            field,
-                            descending: sort.direction == squid_crm_core::ViewSortDirection::Desc,
-                            nulls_first: false,
-                        })
-                    })
+                .map_err(AppError::Internal)?
+            {
+                let fields = state
+                    .db
+                    .list_fields(workspace_id, None)
+                    .await
+                    .map_err(AppError::Internal)?;
+                let field_names: std::collections::HashMap<Uuid, String> = fields
+                    .into_iter()
+                    .filter(|field| field.object_metadata_id == view.object_metadata_id)
+                    .map(|field| (field.id, field.name))
                     .collect();
+                view_filter = crate::group_by::view_filter_node(&view, &field_names);
+                if params.order_by_for_records.is_none() {
+                    request.order_by_for_records = view
+                        .view_sorts
+                        .iter()
+                        .filter_map(|sort| {
+                            let name = field_names.get(&sort.field_metadata_id)?;
+                            let field = match &sort.sub_field_name {
+                                Some(sub_field) => format!("{name}.{sub_field}"),
+                                None => name.clone(),
+                            };
+                            Some(crate::group_by::SortTerm {
+                                field,
+                                descending: sort.direction
+                                    == squid_crm_core::ViewSortDirection::Desc,
+                                nulls_first: false,
+                            })
+                        })
+                        .collect();
+                }
             }
         }
+        Ok(Self {
+            request,
+            filter,
+            view_filter,
+            date_fields: crate::group_by::date_field_set(),
+            records: Vec::new(),
+            failed: None,
+        })
     }
-    let _ = object_name;
 
-    Ok(Json(serde_json::Value::Array(crate::group_by::execute(
-        &records,
-        &request,
-        &date_fields,
-    )?)))
+    fn add(&mut self, record: &impl serde::Serialize) {
+        let record = match serde_json::to_value(record) {
+            Ok(record) => record,
+            Err(error) => {
+                self.failed = Some(error);
+                return;
+            }
+        };
+        let wanted = self.filter.as_ref().is_none_or(|filter| {
+            filtering::matches(filter, &|field| group_by_value(&record, field))
+        }) && self
+            .view_filter
+            .as_ref()
+            .is_none_or(|filter| crate::group_by::matches(filter, &record, &self.date_fields));
+        if wanted {
+            self.records.push(self.request.needed(record));
+        }
+    }
+
+    fn finish(self) -> AppResult<Json<serde_json::Value>> {
+        if let Some(error) = self.failed {
+            return Err(AppError::Internal(error.into()));
+        }
+        Ok(Json(serde_json::Value::Array(crate::group_by::execute(
+            self.records,
+            &self.request,
+            &self.date_fields,
+        )?)))
+    }
 }
 
 fn group_by_value(record: &serde_json::Value, field: &str) -> Option<crate::sorting::SortValue> {
@@ -5123,50 +4730,20 @@ fn group_by_value(record: &serde_json::Value, field: &str) -> Option<crate::sort
     }
 }
 
-fn to_group_records<T: serde::Serialize>(records: &[T]) -> AppResult<Vec<serde_json::Value>> {
-    records
-        .iter()
-        .map(|record| {
-            serde_json::to_value(record).map_err(|error| AppError::Internal(anyhow::anyhow!(error)))
-        })
-        .collect()
-}
-
-async fn all_people(state: &AppState, workspace_id: Uuid) -> AppResult<Vec<serde_json::Value>> {
-    let mut records = Vec::new();
-    let mut offset = 0;
-    loop {
-        let page = state
-            .db
-            .list_persons_page(workspace_id, 1000, offset, None, None, &[], None)
-            .await
-            .map_err(AppError::Internal)?;
-        let count = page.persons.len();
-        records.extend(to_group_records(&page.persons)?);
-        if !page.has_next_page || count == 0 {
-            break;
-        }
-        offset += count as i64;
-    }
-    Ok(records)
-}
-
 pub async fn group_by_people(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(params): Query<GroupByParams>,
 ) -> AppResult<Json<serde_json::Value>> {
     let auth = require_capability(&state, &headers, Capability::Read).await?;
-    let records = all_people(&state, auth.workspace_id).await?;
-    group_by_response(
-        &state,
-        auth.workspace_id,
-        &params,
-        "person",
-        GROUP_PERSON_FIELDS,
-        records,
-    )
-    .await
+    let mut grouping =
+        Grouping::new(&state, auth.workspace_id, &params, GROUP_PERSON_FIELDS).await?;
+    state
+        .db
+        .export_people(auth.workspace_id, None, |record| grouping.add(&record))
+        .await
+        .map_err(AppError::Internal)?;
+    grouping.finish()
 }
 
 pub async fn group_by_companies(
@@ -5175,21 +4752,14 @@ pub async fn group_by_companies(
     Query(params): Query<GroupByParams>,
 ) -> AppResult<Json<serde_json::Value>> {
     let auth = require_capability(&state, &headers, Capability::Read).await?;
-    let (companies, _) = state
+    let mut grouping =
+        Grouping::new(&state, auth.workspace_id, &params, GROUP_COMPANY_FIELDS).await?;
+    state
         .db
-        .list_companies(auth.workspace_id, 10_000, 0)
+        .export_companies(auth.workspace_id, |record| grouping.add(&record))
         .await
         .map_err(AppError::Internal)?;
-    let records = to_group_records(&companies)?;
-    group_by_response(
-        &state,
-        auth.workspace_id,
-        &params,
-        "company",
-        GROUP_COMPANY_FIELDS,
-        records,
-    )
-    .await
+    grouping.finish()
 }
 
 pub async fn group_by_opportunities(
@@ -5198,21 +4768,14 @@ pub async fn group_by_opportunities(
     Query(params): Query<GroupByParams>,
 ) -> AppResult<Json<serde_json::Value>> {
     let auth = require_capability(&state, &headers, Capability::Read).await?;
-    let (opportunities, _) = state
+    let mut grouping =
+        Grouping::new(&state, auth.workspace_id, &params, GROUP_OPPORTUNITY_FIELDS).await?;
+    state
         .db
-        .list_opportunities(auth.workspace_id, 10_000, 0)
+        .export_opportunities(auth.workspace_id, |record| grouping.add(&record))
         .await
         .map_err(AppError::Internal)?;
-    let records = to_group_records(&opportunities)?;
-    group_by_response(
-        &state,
-        auth.workspace_id,
-        &params,
-        "opportunity",
-        GROUP_OPPORTUNITY_FIELDS,
-        records,
-    )
-    .await
+    grouping.finish()
 }
 
 pub async fn group_by_tasks(
@@ -5221,21 +4784,13 @@ pub async fn group_by_tasks(
     Query(params): Query<GroupByParams>,
 ) -> AppResult<Json<serde_json::Value>> {
     let auth = require_capability(&state, &headers, Capability::Read).await?;
-    let (tasks, _) = state
+    let mut grouping = Grouping::new(&state, auth.workspace_id, &params, GROUP_TASK_FIELDS).await?;
+    state
         .db
-        .list_tasks(auth.workspace_id, 10_000, 0)
+        .export_tasks(auth.workspace_id, |record| grouping.add(&record))
         .await
         .map_err(AppError::Internal)?;
-    let records = to_group_records(&tasks)?;
-    group_by_response(
-        &state,
-        auth.workspace_id,
-        &params,
-        "task",
-        GROUP_TASK_FIELDS,
-        records,
-    )
-    .await
+    grouping.finish()
 }
 
 pub async fn group_by_notes(
@@ -5244,21 +4799,13 @@ pub async fn group_by_notes(
     Query(params): Query<GroupByParams>,
 ) -> AppResult<Json<serde_json::Value>> {
     let auth = require_capability(&state, &headers, Capability::Read).await?;
-    let (notes, _) = state
+    let mut grouping = Grouping::new(&state, auth.workspace_id, &params, GROUP_NOTE_FIELDS).await?;
+    state
         .db
-        .list_notes(auth.workspace_id, 10_000, 0)
+        .export_notes(auth.workspace_id, |record| grouping.add(&record))
         .await
         .map_err(AppError::Internal)?;
-    let records = to_group_records(&notes)?;
-    group_by_response(
-        &state,
-        auth.workspace_id,
-        &params,
-        "note",
-        GROUP_NOTE_FIELDS,
-        records,
-    )
-    .await
+    grouping.finish()
 }
 
 pub async fn group_by_task_targets(
@@ -5267,21 +4814,17 @@ pub async fn group_by_task_targets(
     Query(params): Query<GroupByParams>,
 ) -> AppResult<Json<serde_json::Value>> {
     let auth = require_capability(&state, &headers, Capability::Read).await?;
+    let mut grouping =
+        Grouping::new(&state, auth.workspace_id, &params, GROUP_TASK_TARGET_FIELDS).await?;
     let targets = state
         .db
         .list_task_targets(auth.workspace_id, None, None, None, None)
         .await
         .map_err(AppError::Internal)?;
-    let records = to_group_records(&targets)?;
-    group_by_response(
-        &state,
-        auth.workspace_id,
-        &params,
-        "taskTarget",
-        GROUP_TASK_TARGET_FIELDS,
-        records,
-    )
-    .await
+    for target in &targets {
+        grouping.add(target);
+    }
+    grouping.finish()
 }
 
 pub async fn group_by_note_targets(
@@ -5290,21 +4833,17 @@ pub async fn group_by_note_targets(
     Query(params): Query<GroupByParams>,
 ) -> AppResult<Json<serde_json::Value>> {
     let auth = require_capability(&state, &headers, Capability::Read).await?;
+    let mut grouping =
+        Grouping::new(&state, auth.workspace_id, &params, GROUP_NOTE_TARGET_FIELDS).await?;
     let targets = state
         .db
         .list_note_targets(auth.workspace_id, None, None, None, None)
         .await
         .map_err(AppError::Internal)?;
-    let records = to_group_records(&targets)?;
-    group_by_response(
-        &state,
-        auth.workspace_id,
-        &params,
-        "noteTarget",
-        GROUP_NOTE_TARGET_FIELDS,
-        records,
-    )
-    .await
+    for target in &targets {
+        grouping.add(target);
+    }
+    grouping.finish()
 }
 
 #[cfg(test)]
