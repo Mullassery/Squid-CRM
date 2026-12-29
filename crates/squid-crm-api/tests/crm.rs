@@ -3350,6 +3350,127 @@ async fn seeding_still_fills_in_what_is_missing() {
     assert_eq!(flags(&after), flags(&roles));
 }
 
+// ----- exports --------------------------------------------------------------------
+
+fn ids_in(csv: &str) -> Vec<&str> {
+    let mut lines = csv.lines();
+    assert!(lines.next().unwrap().starts_with("id,"), "a header");
+    lines.map(|line| line.split(',').next().unwrap()).collect()
+}
+
+#[tokio::test]
+async fn exports_hold_every_record_past_ten_thousand() {
+    const ALL: usize = 10_050;
+    let crm = Crm::new().await;
+    for (table, column) in [
+        ("person", "name_first"),
+        ("company", "name"),
+        ("opportunity", "name"),
+        ("task", "title"),
+        ("note", "title"),
+    ] {
+        crm.sql(&format!(
+            "INSERT INTO {{s}}.{table} ({column}, created_by, updated_by)
+             SELECT 'R' || lpad(n::text, 6, '0'), '{{}}', '{{}}' FROM generate_series(1, {ALL}) n;
+             INSERT INTO {{s}}.{table} ({column}, created_by, updated_by, deleted_at)
+             VALUES ('Gone', '{{}}', '{{}}', now())"
+        ))
+        .await;
+    }
+    let check = |what: &str, csv: &str| {
+        let ids = ids_in(csv);
+        assert_eq!(ids.len(), ALL, "{what}");
+        let unique: std::collections::HashSet<_> = ids.iter().collect();
+        assert_eq!(unique.len(), ALL, "{what} repeats a record");
+        assert!(csv.contains("R000001") && csv.contains("R010050"), "{what}");
+        assert!(!csv.contains("Gone"), "{what} holds a deleted record");
+    };
+    for resource in ["people", "companies", "opportunities", "tasks", "notes"] {
+        let export = crm.get(&format!("/rest/{resource}/export")).await;
+        assert_eq!(export.status, StatusCode::OK);
+        check(resource, &export.text);
+    }
+
+    let export = crm
+        .post(
+            "/rest/crm/export/company",
+            json!({"columns": ["name"], "sort": [{"field": "name", "descending": true}], "limit": 5, "offset": 5}),
+        )
+        .await;
+    assert_eq!(export.status, StatusCode::OK, "{}", export.text);
+    check("crm export", &export.text);
+    let names: Vec<&str> = export
+        .text
+        .lines()
+        .skip(1)
+        .map(|line| line.split(',').nth(1).unwrap())
+        .collect();
+    assert!(names.windows(2).all(|pair| pair[0] > pair[1]), "in order");
+
+    let audience = crm
+        .post(
+            "/api/v1/audiences",
+            json!({"name": "All", "filter": {"FirstName": {"StartsWith": "R"}}}),
+        )
+        .await;
+    let audience = audience.ok()["id"].as_str().unwrap().to_string();
+    let restricted: Uuid = ids_in(&crm.get("/rest/people/export").await.text)[0]
+        .parse()
+        .unwrap();
+    crm.db
+        .dsr_restrict(crm.workspace, &[restricted], &["all".to_string()], "req")
+        .await
+        .unwrap();
+    for format in ["csv", "json", "jsonl"] {
+        let made = crm
+            .post(
+                &format!("/api/v1/audiences/{audience}/exports"),
+                json!({"format": format}),
+            )
+            .await
+            .ok();
+        assert_eq!(made["row_count"], ALL as i64 - 1, "{format}");
+        assert_eq!(made["restricted_excluded"], 1, "{format}");
+        let id = made["id"].as_str().unwrap();
+        let file = crm
+            .get(&format!("/api/v1/audiences/{audience}/exports/{id}"))
+            .await;
+        assert!(!file.text.contains(&restricted.to_string()), "{format}");
+        let count = match format {
+            "csv" => ids_in(&file.text).len(),
+            _ => {
+                let content = file.ok()["content"].as_str().unwrap().to_string();
+                if format == "json" {
+                    let people: Vec<Value> = serde_json::from_str(&content).unwrap();
+                    people.len()
+                } else {
+                    content
+                        .lines()
+                        .filter(|line| serde_json::from_str::<Value>(line).is_ok())
+                        .count()
+                }
+            }
+        };
+        assert_eq!(count, ALL - 1, "{format}");
+    }
+}
+
+#[tokio::test]
+async fn exports_of_nothing_still_check_their_columns() {
+    let crm = Crm::new().await;
+    let export = crm
+        .post("/rest/crm/export/company", json!({"columns": ["name"]}))
+        .await;
+    assert_eq!(
+        (export.status, export.text.as_str()),
+        (StatusCode::OK, "id,name")
+    );
+    let export = crm
+        .post("/rest/crm/export/company", json!({"columns": ["nope"]}))
+        .await;
+    assert_eq!(export.status, StatusCode::BAD_REQUEST);
+}
+
 // ----- the assistant --------------------------------------------------------------
 
 /// A stand-in for a provider: gives `reply` and keeps what it was asked.

@@ -37,6 +37,7 @@ use uuid::Uuid;
 pub mod actor;
 pub mod crm;
 pub mod dsr;
+mod export;
 pub mod listing;
 pub mod members;
 pub mod retention;
@@ -2631,6 +2632,7 @@ impl Db {
         Ok(row.as_ref().map(row_to_audience_export))
     }
 
+    /// Without `content`, which can be large.
     pub async fn list_audience_exports(
         &self,
         workspace_id: Uuid,
@@ -2638,7 +2640,7 @@ impl Db {
     ) -> anyhow::Result<Vec<AudienceExportRecord>> {
         let rows = sqlx::query(
             "SELECT e.id, e.audience_id, e.audience_version, e.format, e.row_count, e.restricted_excluded,
-                    e.content, e.created_at
+                    '' AS content, e.created_at
              FROM core.audience_exports e
              JOIN core.audiences a ON a.id = e.audience_id
              WHERE a.workspace_id = $1 AND a.id = $2 AND a.deleted_at IS NULL

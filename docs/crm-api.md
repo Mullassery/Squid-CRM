@@ -58,8 +58,8 @@ Returns `{records, total, groups, labels}`. Groups nest. `company.*` and
 | date | `on` `before` `after` `inLastDays` `notInLastDays` `inNextDays` `period` |
 | all | `isEmpty` `isNotEmpty` |
 
-`POST export/{object}` takes the same body and returns CSV, custom fields
-included. `POST import/{object}` takes `{csv, mapping, matchBy, dryRun}`:
+`POST export/{object}` takes the same body and returns every matching record as
+CSV, custom fields included; `limit` and `offset` are ignored. `POST import/{object}` takes `{csv, mapping, matchBy, dryRun}`:
 `mapping` maps column names to field keys, `matchBy` (`id`, `email`, `name`)
 updates existing records, `dryRun` only reports. Related records are found by id
 or exact name; a row naming one that does not exist is reported and skipped. The

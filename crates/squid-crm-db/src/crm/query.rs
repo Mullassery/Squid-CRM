@@ -478,54 +478,16 @@ impl Db {
             }
             None => None,
         };
-        let mut columns: Vec<&Field> = Vec::new();
-        for key in query.columns.iter().chain(&query.group_by) {
-            let field = find(fields, key)?;
-            if field.filter_only {
-                return Err(invalid(format!("{key} can only be used in a filter")));
-            }
-            if !columns.iter().any(|c| c.key == field.key) {
-                columns.push(field);
-            }
-        }
-
-        let mut sql = Sql::new("SELECT jsonb_build_object('id', t.id, 'title', ");
-        sql.push(title(object)).push(")");
-        for field in &columns {
-            // Keys are metadata names, which are valid identifiers, or ours.
-            sql.push(format!(
-                " || jsonb_build_object('{}', {})",
-                field.key, field.shown
-            ));
-        }
+        let columns = shown(fields, query.columns.iter().chain(&query.group_by))?;
+        let mut sql = select(object, &columns);
         sql.push(format!(" FROM {table}"));
         Self::push_where(&mut sql, object, fields, query, viewer)?;
         sql.push(" ORDER BY ");
         if let Some(group) = group {
             sql.push(format!("{} NULLS LAST, ", group.sql));
         }
-        if query.sort.len() > 5 {
-            return Err(invalid("At most 5 sort fields"));
-        }
-        for sort in &query.sort {
-            let field = find(fields, &sort.field)?;
-            if field.filter_only {
-                return Err(invalid(format!("Cannot sort by {}", sort.field)));
-            }
-            let expression = match field.kind {
-                Kind::Text => format!("lower(({})::text)", field.sql),
-                Kind::Relation => relation_order(&schema, field),
-                _ => field.sql.clone(),
-            };
-            sql.push(format!(
-                "{expression} {} NULLS LAST, ",
-                if sort.descending { "DESC" } else { "ASC" }
-            ));
-        }
-        if query.sort.is_empty() {
-            sql.push("t.created_at DESC, ");
-        }
-        sql.push("t.id LIMIT ")
+        push_order(&mut sql, &schema, fields, query)?;
+        sql.push(" LIMIT ")
             .push_bind(query.limit.unwrap_or(50).clamp(1, max));
         sql.push(" OFFSET ")
             .push_bind(query.offset.unwrap_or(0).max(0));
@@ -550,6 +512,57 @@ impl Db {
             .labels(workspace_id, &columns, &records, group, &groups)
             .await?;
         Ok(json!({"records": records, "total": total, "groups": groups, "labels": labels}))
+    }
+
+    /// The ids of every record a query matches, in its order, whatever its
+    /// `limit`, `offset` and `group_by`. With `records_by_id` this reads a
+    /// long list in parts that changes made meanwhile cannot shift.
+    pub async fn matching_ids(
+        &self,
+        workspace_id: Uuid,
+        object: &str,
+        fields: &[Field],
+        query: &RecordQuery,
+        user_id: Option<Uuid>,
+    ) -> anyhow::Result<Vec<Uuid>> {
+        let viewer = self
+            .viewer(workspace_id, user_id, query.time_zone.as_deref())
+            .await?;
+        let schema = Self::schema(workspace_id)?;
+        let mut sql = Sql::new(format!(
+            "SELECT t.id FROM {schema}.{} t",
+            quote_identifier(object)
+        ));
+        Self::push_where(&mut sql, object, fields, query, &viewer)?;
+        sql.push(" ORDER BY ");
+        push_order(&mut sql, &schema, fields, query)?;
+        Ok(sql.build_query_scalar().fetch_all(&self.pool).await?)
+    }
+
+    /// `records` and `labels` as in `query_records`, in the order of `ids`.
+    /// Ids that no longer exist are left out.
+    pub async fn records_by_id(
+        &self,
+        workspace_id: Uuid,
+        object: &str,
+        fields: &[Field],
+        columns: &[String],
+        ids: &[Uuid],
+    ) -> anyhow::Result<Value> {
+        let schema = Self::schema(workspace_id)?;
+        let columns = shown(fields, columns)?;
+        let mut sql = select(object, &columns);
+        sql.push(" FROM unnest(").push_bind(ids.to_vec());
+        sql.push(format!(
+            ") WITH ORDINALITY AS wanted(id, place) JOIN {schema}.{} t ON t.id = wanted.id
+             ORDER BY wanted.place",
+            quote_identifier(object)
+        ));
+        let records: Vec<Value> = sql.build_query_scalar().fetch_all(&self.pool).await?;
+        let labels = self
+            .labels(workspace_id, &columns, &records, None, &[])
+            .await?;
+        Ok(json!({"records": records, "labels": labels}))
     }
 
     /// How many records match a filter.
@@ -638,6 +651,69 @@ impl Db {
         }
         Ok(Value::Object(out))
     }
+}
+
+/// The fields to show, each once.
+fn shown<'a>(
+    fields: &'a [Field],
+    keys: impl IntoIterator<Item = &'a String>,
+) -> anyhow::Result<Vec<&'a Field>> {
+    let mut columns: Vec<&Field> = Vec::new();
+    for key in keys {
+        let field = find(fields, key)?;
+        if field.filter_only {
+            return Err(invalid(format!("{key} can only be used in a filter")));
+        }
+        if !columns.iter().any(|c| c.key == field.key) {
+            columns.push(field);
+        }
+    }
+    Ok(columns)
+}
+
+/// `SELECT` one JSON object per record.
+fn select(object: &str, columns: &[&Field]) -> Sql<'static> {
+    let mut sql = Sql::new("SELECT jsonb_build_object('id', t.id, 'title', ");
+    sql.push(title(object)).push(")");
+    for field in columns {
+        // Keys are metadata names, which are valid identifiers, or ours.
+        sql.push(format!(
+            " || jsonb_build_object('{}', {})",
+            field.key, field.shown
+        ));
+    }
+    sql
+}
+
+fn push_order(
+    sql: &mut Sql,
+    schema: &str,
+    fields: &[Field],
+    query: &RecordQuery,
+) -> anyhow::Result<()> {
+    if query.sort.len() > 5 {
+        return Err(invalid("At most 5 sort fields"));
+    }
+    for sort in &query.sort {
+        let field = find(fields, &sort.field)?;
+        if field.filter_only {
+            return Err(invalid(format!("Cannot sort by {}", sort.field)));
+        }
+        let expression = match field.kind {
+            Kind::Text => format!("lower(({})::text)", field.sql),
+            Kind::Relation => relation_order(schema, field),
+            _ => field.sql.clone(),
+        };
+        sql.push(format!(
+            "{expression} {} NULLS LAST, ",
+            if sort.descending { "DESC" } else { "ASC" }
+        ));
+    }
+    if query.sort.is_empty() {
+        sql.push("t.created_at DESC, ");
+    }
+    sql.push("t.id");
+    Ok(())
 }
 
 /// Sort relation columns by what the reader sees, not by id.

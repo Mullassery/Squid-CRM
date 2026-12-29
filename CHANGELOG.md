@@ -21,6 +21,10 @@ The first start adds an index to each workspace's companies
 - Records after the first 10,000 were missing from these lists, their totals and
   GraphQL lookups of one record. Sorting by a contact looked at the first 1,000
   people only.
+- Exports hold every record. `/rest/people/export` stopped at 1,000 people, the
+  other `/rest/{resource}/export` routes and audience exports at 10,000 records,
+  without saying so. `/rest/crm/export` refused more than 10,000, and could
+  repeat or skip a record that changed meanwhile.
 - Reading a list waited for every open change to the same table.
 - A GraphQL opportunity filter on the contact's company was ignored inside
   `and`, `or` or `not`.

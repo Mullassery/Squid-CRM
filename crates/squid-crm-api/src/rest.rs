@@ -551,19 +551,22 @@ fn csv_escape(value: &str) -> String {
     }
 }
 
-pub(crate) fn csv_response(rows: Vec<Vec<String>>) -> AppResult<axum::response::Response> {
+/// Add a line to a CSV text.
+pub(crate) fn push_csv(csv: &mut String, row: &[String]) {
+    if !csv.is_empty() {
+        csv.push('\n');
+    }
+    for (index, value) in row.iter().enumerate() {
+        if index > 0 {
+            csv.push(',');
+        }
+        csv.push_str(&csv_escape(value));
+    }
+}
+
+pub(crate) fn csv_response(body: String) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let body = rows
-        .into_iter()
-        .map(|row| {
-            row.iter()
-                .map(|value| csv_escape(value))
-                .collect::<Vec<_>>()
-                .join(",")
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    Ok((
+    (
         [
             (axum::http::header::CONTENT_TYPE, "text/csv; charset=utf-8"),
             (
@@ -573,7 +576,7 @@ pub(crate) fn csv_response(rows: Vec<Vec<String>>) -> AppResult<axum::response::
         ],
         body,
     )
-        .into_response())
+        .into_response()
 }
 
 // ----- audiences /api/v1 (integration surface for the Voxora ecosystem) ----
@@ -611,7 +614,6 @@ pub struct ListAudiencesParams {
 
 const AUDIENCE_NAME_MAX: usize = 200;
 const AUDIENCE_DESCRIPTION_MAX: usize = 5_000;
-const AUDIENCE_EXPORT_MAX_PERSONS: usize = 10_000;
 
 async fn load_audience_for_workspace(
     state: &AppState,
@@ -625,40 +627,6 @@ async fn load_audience_for_workspace(
         .map_err(AppError::Internal)?
         .ok_or_else(|| AppError::NotFound("audience not found".to_string()))?;
     Ok(audience)
-}
-
-async fn materialize_audience_members(
-    state: &AppState,
-    workspace_id: uuid::Uuid,
-    audience: &squid_crm_core::AudienceRecord,
-) -> AppResult<(Vec<squid_crm_core::Person>, usize)> {
-    let mut members = Vec::new();
-    let mut offset = 0;
-    let page_size = 500usize;
-    while members.len() < AUDIENCE_EXPORT_MAX_PERSONS {
-        let page = state
-            .db
-            .list_persons_page(
-                workspace_id,
-                page_size as i64,
-                offset as i64,
-                None,
-                None,
-                &[],
-                Some(&audience.filter),
-            )
-            .await
-            .map_err(AppError::Internal)?;
-        offset += page.persons.len();
-        members.extend(page.persons);
-        if !page.has_next_page || offset >= AUDIENCE_EXPORT_MAX_PERSONS {
-            break;
-        }
-    }
-    if members.len() > AUDIENCE_EXPORT_MAX_PERSONS {
-        members.truncate(AUDIENCE_EXPORT_MAX_PERSONS);
-    }
-    Ok((members, offset))
 }
 
 fn validate_audience_input(name: &str, description: Option<&str>) -> AppResult<()> {
@@ -897,6 +865,25 @@ pub struct CreateAudienceExportInput {
     pub format: String,
 }
 
+const AUDIENCE_CSV_HEADER: &str = "id,createdAt,updatedAt,firstName,lastName,primaryEmail,jobTitle";
+
+fn audience_csv(person: squid_crm_core::Person) -> String {
+    let mut line = String::new();
+    push_csv(
+        &mut line,
+        &[
+            person.id.to_string(),
+            person.created_at.to_rfc3339(),
+            person.updated_at.to_rfc3339(),
+            person.name.first_name,
+            person.name.last_name,
+            person.emails.primary_email,
+            person.job_title.unwrap_or_default(),
+        ],
+    );
+    line
+}
+
 pub async fn create_audience_export(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -910,73 +897,58 @@ pub async fn create_audience_export(
         return Err(AppError::BadRequest("format is required".to_string()));
     }
 
-    let (members, _) = materialize_audience_members(&state, auth.workspace_id, &audience).await?;
+    if !matches!(format.as_str(), "json" | "jsonl" | "csv") {
+        return Err(AppError::BadRequest(format!(
+            "unsupported export format '{format}' (expected json, jsonl, or csv)"
+        )));
+    }
+
+    let mut members: Vec<(Uuid, String)> = Vec::new();
+    let mut unreadable = None;
+    state
+        .db
+        .export_people(auth.workspace_id, Some(&audience.filter), |person| {
+            let id = person.id;
+            let line = match format.as_str() {
+                "csv" => Ok(audience_csv(person)),
+                "jsonl" => serde_json::to_string(&person),
+                _ => serde_json::to_value(&person).map(|value| value.to_string()),
+            };
+            match line {
+                Ok(line) => members.push((id, line)),
+                Err(error) => unreadable = Some(error),
+            }
+        })
+        .await
+        .map_err(AppError::Internal)?;
+    if let Some(error) = unreadable {
+        return Err(AppError::Internal(error.into()));
+    }
     // Restricted (Art. 18) or objecting (Art. 21) people never leave in an
-    // export; the snapshot records how many were left out.
+    // export; the snapshot records how many were left out. Read last, so a
+    // restriction made while people were read counts too.
     let restricted = state
         .db
         .restricted_person_ids(auth.workspace_id)
         .await
         .map_err(AppError::Internal)?;
     let before = members.len();
-    let members: Vec<squid_crm_core::Person> = members
+    let lines: Vec<String> = members
         .into_iter()
-        .filter(|person| !restricted.contains(&person.id))
+        .filter(|(id, _)| !restricted.contains(id))
+        .map(|(_, line)| line)
         .collect();
-    let restricted_excluded = (before - members.len()).min(i32::MAX as usize) as i32;
-
+    let restricted_excluded = (before - lines.len()).min(i32::MAX as usize) as i32;
+    let row_count = lines.len().min(i32::MAX as usize) as i32;
     let content = match format.as_str() {
-        "json" | "jsonl" => {
-            let render = match format.as_str() {
-                "jsonl" => members
-                    .iter()
-                    .map(|person| {
-                        serde_json::to_string(person).map_err(|e| AppError::Internal(e.into()))
-                    })
-                    .collect::<Result<Vec<String>, AppError>>()?
-                    .join("\n"),
-                _ => serde_json::to_value(&members)
-                    .map_err(|e| AppError::Internal(e.into()))?
-                    .to_string(),
-            };
-            render
-        }
-        "csv" => {
-            let mut rows = vec![
-                "id,createdAt,updatedAt,firstName,lastName,primaryEmail,jobTitle"
-                    .split(',')
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>(),
-            ];
-            for person in &members {
-                rows.push(vec![
-                    person.id.to_string(),
-                    person.created_at.to_rfc3339(),
-                    person.updated_at.to_rfc3339(),
-                    person.name.first_name.clone(),
-                    person.name.last_name.clone(),
-                    person.emails.primary_email.clone(),
-                    person.job_title.clone().unwrap_or_default(),
-                ]);
-            }
-            rows.into_iter()
-                .map(|row| {
-                    row.iter()
-                        .map(|v| csv_escape(v))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        }
-        other => {
-            return Err(AppError::BadRequest(format!(
-                "unsupported export format '{other}' (expected json, jsonl, or csv)"
-            )))
-        }
+        "csv" => std::iter::once(AUDIENCE_CSV_HEADER.to_string())
+            .chain(lines)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        "jsonl" => lines.join("\n"),
+        _ => format!("[{}]", lines.join(",")),
     };
 
-    let row_count = members.len().min(i32::MAX as usize) as i32;
     let record = state
         .db
         .create_audience_export(
@@ -1063,33 +1035,31 @@ pub async fn export_people(
     headers: HeaderMap,
 ) -> AppResult<axum::response::Response> {
     let auth = require_capability(&state, &headers, Capability::Read).await?;
-    let page = state
+    let mut csv =
+        "id,createdAt,updatedAt,firstName,lastName,primaryEmail,jobTitle,companyId".to_string();
+    state
         .db
-        .list_persons_page(auth.workspace_id, 10_000, 0, None, None, &[], None)
+        .export_people(auth.workspace_id, None, |person| {
+            push_csv(
+                &mut csv,
+                &[
+                    person.id.to_string(),
+                    person.created_at.to_rfc3339(),
+                    person.updated_at.to_rfc3339(),
+                    person.name.first_name,
+                    person.name.last_name,
+                    person.emails.primary_email,
+                    person.job_title.unwrap_or_default(),
+                    person
+                        .company_id
+                        .map(|id| id.to_string())
+                        .unwrap_or_default(),
+                ],
+            );
+        })
         .await
         .map_err(AppError::Internal)?;
-    let mut rows = vec![
-        "id,createdAt,updatedAt,firstName,lastName,primaryEmail,jobTitle,companyId"
-            .split(',')
-            .map(ToString::to_string)
-            .collect::<Vec<_>>(),
-    ];
-    for person in page.persons {
-        rows.push(vec![
-            person.id.to_string(),
-            person.created_at.to_rfc3339(),
-            person.updated_at.to_rfc3339(),
-            person.name.first_name,
-            person.name.last_name,
-            person.emails.primary_email,
-            person.job_title.unwrap_or_default(),
-            person
-                .company_id
-                .map(|id| id.to_string())
-                .unwrap_or_default(),
-        ]);
-    }
-    csv_response(rows)
+    Ok(csv_response(csv))
 }
 
 fn parse_csv_line(line: &str) -> Vec<String> {
@@ -1343,31 +1313,27 @@ pub async fn export_companies(
     headers: HeaderMap,
 ) -> AppResult<axum::response::Response> {
     let auth = require_capability(&state, &headers, Capability::Read).await?;
-    let (companies, _) = state
+    let mut csv = "id,createdAt,updatedAt,name,accountOwnerId".to_string();
+    state
         .db
-        .list_companies(auth.workspace_id, 10_000, 0)
+        .export_companies(auth.workspace_id, |company| {
+            push_csv(
+                &mut csv,
+                &[
+                    company.id.to_string(),
+                    company.created_at.to_rfc3339(),
+                    company.updated_at.to_rfc3339(),
+                    company.name.unwrap_or_default(),
+                    company
+                        .account_owner_id
+                        .map(|id| id.to_string())
+                        .unwrap_or_default(),
+                ],
+            );
+        })
         .await
         .map_err(AppError::Internal)?;
-    let mut rows = vec![vec![
-        "id".to_string(),
-        "createdAt".to_string(),
-        "updatedAt".to_string(),
-        "name".to_string(),
-        "accountOwnerId".to_string(),
-    ]];
-    for company in companies {
-        rows.push(vec![
-            company.id.to_string(),
-            company.created_at.to_rfc3339(),
-            company.updated_at.to_rfc3339(),
-            company.name.unwrap_or_default(),
-            company
-                .account_owner_id
-                .map(|id| id.to_string())
-                .unwrap_or_default(),
-        ]);
-    }
-    csv_response(rows)
+    Ok(csv_response(csv))
 }
 
 pub async fn export_opportunities(
@@ -1375,38 +1341,32 @@ pub async fn export_opportunities(
     headers: HeaderMap,
 ) -> AppResult<axum::response::Response> {
     let auth = require_capability(&state, &headers, Capability::Read).await?;
-    let (opportunities, _) = state
+    let mut csv = "id,createdAt,updatedAt,name,stage,closeDate,companyId".to_string();
+    state
         .db
-        .list_opportunities(auth.workspace_id, 10_000, 0)
+        .export_opportunities(auth.workspace_id, |opportunity| {
+            push_csv(
+                &mut csv,
+                &[
+                    opportunity.id.to_string(),
+                    opportunity.created_at.to_rfc3339(),
+                    opportunity.updated_at.to_rfc3339(),
+                    opportunity.name.unwrap_or_default(),
+                    opportunity.stage.as_str().to_string(),
+                    opportunity
+                        .close_date
+                        .map(|date| date.to_rfc3339())
+                        .unwrap_or_default(),
+                    opportunity
+                        .company_id
+                        .map(|id| id.to_string())
+                        .unwrap_or_default(),
+                ],
+            );
+        })
         .await
         .map_err(AppError::Internal)?;
-    let mut rows = vec![vec![
-        "id".to_string(),
-        "createdAt".to_string(),
-        "updatedAt".to_string(),
-        "name".to_string(),
-        "stage".to_string(),
-        "closeDate".to_string(),
-        "companyId".to_string(),
-    ]];
-    for opportunity in opportunities {
-        rows.push(vec![
-            opportunity.id.to_string(),
-            opportunity.created_at.to_rfc3339(),
-            opportunity.updated_at.to_rfc3339(),
-            opportunity.name.unwrap_or_default(),
-            opportunity.stage.as_str().to_string(),
-            opportunity
-                .close_date
-                .map(|date| date.to_rfc3339())
-                .unwrap_or_default(),
-            opportunity
-                .company_id
-                .map(|id| id.to_string())
-                .unwrap_or_default(),
-        ]);
-    }
-    csv_response(rows)
+    Ok(csv_response(csv))
 }
 
 pub async fn export_tasks(
@@ -1414,38 +1374,32 @@ pub async fn export_tasks(
     headers: HeaderMap,
 ) -> AppResult<axum::response::Response> {
     let auth = require_capability(&state, &headers, Capability::Read).await?;
-    let (tasks, _) = state
+    let mut csv = "id,createdAt,updatedAt,title,status,dueAt,assigneeId".to_string();
+    state
         .db
-        .list_tasks(auth.workspace_id, 10_000, 0)
+        .export_tasks(auth.workspace_id, |task| {
+            push_csv(
+                &mut csv,
+                &[
+                    task.id.to_string(),
+                    task.created_at.to_rfc3339(),
+                    task.updated_at.to_rfc3339(),
+                    task.title.unwrap_or_default(),
+                    task.status
+                        .map(|status| status.as_str().to_string())
+                        .unwrap_or_default(),
+                    task.due_at
+                        .map(|date| date.to_rfc3339())
+                        .unwrap_or_default(),
+                    task.assignee_id
+                        .map(|id| id.to_string())
+                        .unwrap_or_default(),
+                ],
+            );
+        })
         .await
         .map_err(AppError::Internal)?;
-    let mut rows = vec![vec![
-        "id".to_string(),
-        "createdAt".to_string(),
-        "updatedAt".to_string(),
-        "title".to_string(),
-        "status".to_string(),
-        "dueAt".to_string(),
-        "assigneeId".to_string(),
-    ]];
-    for task in tasks {
-        rows.push(vec![
-            task.id.to_string(),
-            task.created_at.to_rfc3339(),
-            task.updated_at.to_rfc3339(),
-            task.title.unwrap_or_default(),
-            task.status
-                .map(|status| status.as_str().to_string())
-                .unwrap_or_default(),
-            task.due_at
-                .map(|date| date.to_rfc3339())
-                .unwrap_or_default(),
-            task.assignee_id
-                .map(|id| id.to_string())
-                .unwrap_or_default(),
-        ]);
-    }
-    csv_response(rows)
+    Ok(csv_response(csv))
 }
 
 pub async fn export_notes(
@@ -1453,26 +1407,23 @@ pub async fn export_notes(
     headers: HeaderMap,
 ) -> AppResult<axum::response::Response> {
     let auth = require_capability(&state, &headers, Capability::Read).await?;
-    let (notes, _) = state
+    let mut csv = "id,createdAt,updatedAt,title".to_string();
+    state
         .db
-        .list_notes(auth.workspace_id, 10_000, 0)
+        .export_notes(auth.workspace_id, |note| {
+            push_csv(
+                &mut csv,
+                &[
+                    note.id.to_string(),
+                    note.created_at.to_rfc3339(),
+                    note.updated_at.to_rfc3339(),
+                    note.title.unwrap_or_default(),
+                ],
+            );
+        })
         .await
         .map_err(AppError::Internal)?;
-    let mut rows = vec![vec![
-        "id".to_string(),
-        "createdAt".to_string(),
-        "updatedAt".to_string(),
-        "title".to_string(),
-    ]];
-    for note in notes {
-        rows.push(vec![
-            note.id.to_string(),
-            note.created_at.to_rfc3339(),
-            note.updated_at.to_rfc3339(),
-            note.title.unwrap_or_default(),
-        ]);
-    }
-    csv_response(rows)
+    Ok(csv_response(csv))
 }
 
 pub async fn get_person(
