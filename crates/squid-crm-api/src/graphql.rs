@@ -32,17 +32,18 @@ use squid_crm_core::{
     UpdateViewFieldGroupInput, UpdateViewFieldInput, UpdateViewFilterGroupInput,
     UpdateViewFilterInput, UpdateViewGroupInput, UpdateViewInput, UpdateViewSortInput,
     User as CoreUser, UuidOp, View, ViewField, ViewFieldGroup, ViewFilter, ViewFilterGroup,
-    ViewGroup, ViewSort, ViewType, WebhookRecord, WorkspaceMember as CoreWorkspaceMember,
+    ViewGroup, ViewSort, ViewType, WebhookRecord,
 };
 use squid_crm_db::{OrderTerm, PersonColumn};
 use uuid::Uuid;
 
 use crate::auth::{normalize_email, unique_subdomain};
 use crate::current_user::{self, User, Workspace, WorkspaceMemberGql};
-use crate::sorting::{sort_records, SortTerm};
+use crate::sorting::SortTerm;
 use crate::{
     clear_session_cookies, resolve_auth_with_policy, session_cookie, AppState, AuthTokenPair,
 };
+use squid_crm_db::listing::{FilterOp, ListFilter, ListQuery};
 
 pub type SquidCrmSchema = Schema<QueryRoot, MutationRoot, EmptySubscription>;
 
@@ -980,211 +981,44 @@ fn json_order_terms(raw: &[serde_json::Value]) -> Vec<SortTerm> {
     terms
 }
 
-pub(crate) fn sort_companies(items: &mut [Company], terms: &[SortTerm]) {
-    sort_records(items, terms, crate::sorting::company_value);
+#[allow(clippy::too_many_arguments)]
+fn list_query(
+    filter: ListFilter,
+    order_by: Option<&[serde_json::Value]>,
+    first: Option<i64>,
+    last: Option<i64>,
+    offset: Option<i64>,
+    before: Option<&str>,
+    after: Option<&str>,
+    max_page_size: i64,
+) -> async_graphql::Result<ListQuery> {
+    let cursor = |raw: Option<&str>| {
+        raw.map(crate::rest::decode_cursor)
+            .transpose()
+            .map_err(gql_err)
+    };
+    Ok(ListQuery {
+        filter: Some(filter),
+        order: json_order_terms(order_by.unwrap_or_default())
+            .into_iter()
+            .map(Into::into)
+            .collect(),
+        limit: first.or(last).unwrap_or(20).clamp(1, max_page_size),
+        offset: offset.unwrap_or(0).max(0),
+        after: cursor(after)?,
+        before: cursor(before)?,
+        after_replaces_offset: false,
+        end_past_last: true,
+    })
 }
 
-fn sort_companies_related(
-    items: &mut [Company],
-    terms: &[SortTerm],
-    members: &HashMap<Uuid, (CoreWorkspaceMember, CoreUser)>,
-) {
-    sort_records(items, terms, |company, field| {
-        crate::sorting::company_related_value(company, field, members)
-    });
-}
-
-fn sort_tasks_related(
-    items: &mut [Task],
-    terms: &[SortTerm],
-    members: &HashMap<Uuid, (CoreWorkspaceMember, CoreUser)>,
-) {
-    sort_records(items, terms, |task, field| {
-        crate::sorting::task_related_value(task, field, members)
-    });
-}
-
-async fn workspace_member_map(
-    state: &AppState,
-    workspace_id: Uuid,
-) -> async_graphql::Result<HashMap<Uuid, (CoreWorkspaceMember, CoreUser)>> {
-    Ok(state
-        .db
-        .list_workspace_members_with_users(workspace_id)
-        .await
-        .map_err(|e| gql_err(AppError::Internal(e.into())))?
-        .into_iter()
-        .map(|(member, user)| (member.user_id, (member, user)))
-        .collect())
-}
-
-fn sort_opportunities_related(
-    items: &mut [Opportunity],
-    terms: &[SortTerm],
-    companies: &HashMap<Uuid, Company>,
-    people: &HashMap<Uuid, Person>,
-) {
-    sort_records(items, terms, |opportunity, field| {
-        crate::sorting::opportunity_related_value(opportunity, field, companies, people)
-    });
-}
-
-fn order_uses_prefix(terms: &[SortTerm], prefix: &str) -> bool {
-    terms.iter().any(|term| term.field.starts_with(prefix))
-}
-
-pub(crate) fn sort_tasks(items: &mut [Task], terms: &[SortTerm]) {
-    sort_records(items, terms, crate::sorting::task_value);
-}
-
-pub(crate) fn sort_notes(items: &mut [Note], terms: &[SortTerm]) {
-    sort_records(items, terms, crate::sorting::note_value);
-}
-
-pub(crate) fn sort_task_targets(items: &mut [TaskTarget], terms: &[SortTerm]) {
-    sort_records(items, terms, crate::sorting::task_target_value);
-}
-
-pub(crate) fn sort_note_targets(items: &mut [NoteTarget], terms: &[SortTerm]) {
-    sort_records(items, terms, crate::sorting::note_target_value);
-}
-
-async fn sort_task_targets_with_relations(
-    state: &AppState,
-    workspace_id: Uuid,
-    items: &mut [TaskTarget],
-    terms: &[SortTerm],
-) -> async_graphql::Result<()> {
-    let mut tasks = HashMap::new();
-    let mut companies = HashMap::new();
-    let mut opportunities = HashMap::new();
-    let mut people = HashMap::new();
-    for term in terms {
-        if term.field.starts_with("task.") && tasks.is_empty() {
-            tasks = state
-                .db
-                .list_tasks(workspace_id, 10_000, 0)
-                .await
-                .map_err(|e| gql_err(AppError::Internal(e)))?
-                .0
-                .into_iter()
-                .map(|task| (task.id, task))
-                .collect();
-        }
-        if term.field.starts_with("targetCompany.") && companies.is_empty() {
-            companies = state
-                .db
-                .list_companies(workspace_id, 10_000, 0)
-                .await
-                .map_err(|e| gql_err(AppError::Internal(e)))?
-                .0
-                .into_iter()
-                .map(|company| (company.id, company))
-                .collect();
-        }
-        if term.field.starts_with("targetOpportunity.") && opportunities.is_empty() {
-            opportunities = state
-                .db
-                .list_opportunities(workspace_id, 10_000, 0)
-                .await
-                .map_err(|e| gql_err(AppError::Internal(e)))?
-                .0
-                .into_iter()
-                .map(|opportunity| (opportunity.id, opportunity))
-                .collect();
-        }
-        if term.field.starts_with("targetPerson.") && people.is_empty() {
-            people = state
-                .db
-                .list_persons_page(workspace_id, 10_000, 0, None, None, &[], None)
-                .await
-                .map_err(|e| gql_err(AppError::Internal(e)))?
-                .persons
-                .into_iter()
-                .map(|person| (person.id, person))
-                .collect();
-        }
+/// The first record that matches.
+fn first_match(filter: ListFilter) -> ListQuery {
+    ListQuery {
+        filter: Some(filter),
+        limit: 1,
+        ..ListQuery::default()
     }
-    sort_records(items, terms, |target, field| {
-        crate::sorting::task_target_related_value(
-            target,
-            field,
-            &tasks,
-            &companies,
-            &opportunities,
-            &people,
-        )
-    });
-    Ok(())
-}
-
-async fn sort_note_targets_with_relations(
-    state: &AppState,
-    workspace_id: Uuid,
-    items: &mut [NoteTarget],
-    terms: &[SortTerm],
-) -> async_graphql::Result<()> {
-    let mut notes = HashMap::new();
-    let mut companies = HashMap::new();
-    let mut opportunities = HashMap::new();
-    let mut people = HashMap::new();
-    for term in terms {
-        if term.field.starts_with("note.") && notes.is_empty() {
-            notes = state
-                .db
-                .list_notes(workspace_id, 10_000, 0)
-                .await
-                .map_err(|e| gql_err(AppError::Internal(e)))?
-                .0
-                .into_iter()
-                .map(|note| (note.id, note))
-                .collect();
-        }
-        if term.field.starts_with("targetCompany.") && companies.is_empty() {
-            companies = state
-                .db
-                .list_companies(workspace_id, 10_000, 0)
-                .await
-                .map_err(|e| gql_err(AppError::Internal(e)))?
-                .0
-                .into_iter()
-                .map(|company| (company.id, company))
-                .collect();
-        }
-        if term.field.starts_with("targetOpportunity.") && opportunities.is_empty() {
-            opportunities = state
-                .db
-                .list_opportunities(workspace_id, 10_000, 0)
-                .await
-                .map_err(|e| gql_err(AppError::Internal(e)))?
-                .0
-                .into_iter()
-                .map(|opportunity| (opportunity.id, opportunity))
-                .collect();
-        }
-        if term.field.starts_with("targetPerson.") && people.is_empty() {
-            people = state
-                .db
-                .list_persons_page(workspace_id, 10_000, 0, None, None, &[], None)
-                .await
-                .map_err(|e| gql_err(AppError::Internal(e)))?
-                .persons
-                .into_iter()
-                .map(|person| (person.id, person))
-                .collect();
-        }
-    }
-    sort_records(items, terms, |target, field| {
-        crate::sorting::note_target_related_value(
-            target,
-            field,
-            &notes,
-            &companies,
-            &opportunities,
-            &people,
-        )
-    });
-    Ok(())
 }
 
 #[derive(Debug, InputObject)]
@@ -2257,28 +2091,6 @@ async fn reachable_api_key(
     Ok(key)
 }
 
-fn string_op_matches(ops: &[StringOp], actual: Option<&str>) -> bool {
-    let actual = actual.unwrap_or_default();
-    ops.iter().all(|op| match op {
-        StringOp::Eq(expected) => actual == expected,
-        StringOp::Neq(expected) => actual != expected,
-        StringOp::Gt(expected) => actual > expected.as_str(),
-        StringOp::Gte(expected) => actual >= expected.as_str(),
-        StringOp::Lt(expected) => actual < expected.as_str(),
-        StringOp::Lte(expected) => actual <= expected.as_str(),
-        StringOp::In(values) => values.iter().any(|value| value == actual),
-        StringOp::StartsWith(value) => actual.starts_with(value),
-        StringOp::EndsWith(value) => actual.ends_with(value),
-        StringOp::Like(pattern) => pattern.trim_matches('%') == actual,
-        StringOp::ILike(pattern) => actual
-            .to_lowercase()
-            .contains(&pattern.trim_matches('%').to_lowercase()),
-        StringOp::Regex(_) | StringOp::IRegex(_) => true,
-        StringOp::IsNull(true) => false,
-        StringOp::IsNull(false) => true,
-    })
-}
-
 fn date_op_matches(ops: &[DateOp], actual: Option<chrono::DateTime<Utc>>) -> bool {
     ops.iter().all(|op| match op {
         DateOp::Eq(expected) => actual == Some(*expected),
@@ -2303,141 +2115,341 @@ fn uuid_op_matches(ops: &[UuidOp], actual: Option<Uuid>) -> bool {
     })
 }
 
-fn company_filter_matches(company: &Company, filter: &CompanyFilterInput) -> bool {
-    if let Some(and) = filter.and.as_ref() {
-        if !and
-            .iter()
-            .all(|filter| company_filter_matches(company, filter))
-        {
-            return false;
-        }
+fn leaf(field: &str, op: FilterOp, values: Vec<String>) -> ListFilter {
+    ListFilter::Leaf {
+        field: field.to_string(),
+        op,
+        values,
+        or_empty: true,
     }
-    if let Some(or) = filter.or.as_ref() {
-        if !or
-            .iter()
-            .any(|filter| company_filter_matches(company, filter))
-        {
-            return false;
-        }
-    }
-    if let Some(not) = filter.not.as_ref() {
-        if company_filter_matches(company, not) {
-            return false;
-        }
-    }
-    if let Some(id) = &filter.id {
-        if !uuid_op_matches(&uuid_ops(id), Some(company.id)) {
-            return false;
-        }
-    }
-    if let Some(created_at) = &filter.created_at {
-        if !date_op_matches(&date_ops(created_at), Some(company.created_at)) {
-            return false;
-        }
-    }
-    if let Some(updated_at) = &filter.updated_at {
-        if !date_op_matches(&date_ops(updated_at), Some(company.updated_at)) {
-            return false;
-        }
-    }
-    if let Some(name) = &filter.name {
-        if !string_op_matches(&string_ops(name), company.name.as_deref()) {
-            return false;
-        }
-    }
-    if let Some(account_owner_id) = &filter.account_owner_id {
-        if !uuid_op_matches(&uuid_ops(account_owner_id), company.account_owner_id) {
-            return false;
-        }
-    }
-    true
 }
 
-fn person_filter_matches(
-    person: &Person,
-    filter: &PersonFilterInput,
-    companies: &HashMap<Uuid, Company>,
-) -> bool {
-    if let Some(and) = filter.and.as_ref() {
-        if !and
-            .iter()
-            .all(|filter| person_filter_matches(person, filter, companies))
-        {
-            return false;
+fn string_op_filter(field: &str, op: StringOp) -> ListFilter {
+    let one = |op, value| leaf(field, op, vec![value]);
+    match op {
+        StringOp::Eq(value) => one(FilterOp::Eq, value),
+        StringOp::Neq(value) => one(FilterOp::Neq, value),
+        StringOp::Gt(value) => one(FilterOp::Gt, value),
+        StringOp::Gte(value) => one(FilterOp::Gte, value),
+        StringOp::Lt(value) => one(FilterOp::Lt, value),
+        StringOp::Lte(value) => one(FilterOp::Lte, value),
+        StringOp::In(values) => leaf(field, FilterOp::In, values),
+        StringOp::StartsWith(value) => one(FilterOp::StartsWith, value),
+        StringOp::EndsWith(value) => one(FilterOp::EndsWith, value),
+        StringOp::Like(value) => one(FilterOp::Eq, value.trim_matches('%').to_string()),
+        StringOp::ILike(value) => one(FilterOp::IContains, value.trim_matches('%').to_string()),
+        StringOp::Regex(_) | StringOp::IRegex(_) | StringOp::IsNull(false) => {
+            ListFilter::And(Vec::new())
+        }
+        StringOp::IsNull(true) => leaf(field, FilterOp::Never, Vec::new()),
+    }
+}
+
+fn date_op_filter(field: &str, op: DateOp) -> ListFilter {
+    let one = |op, value: DateTime<Utc>| leaf(field, op, vec![value.to_rfc3339()]);
+    match op {
+        DateOp::Eq(value) => one(FilterOp::Eq, value),
+        DateOp::Neq(value) => one(FilterOp::Neq, value),
+        DateOp::Gt(value) => one(FilterOp::Gt, value),
+        DateOp::Gte(value) => one(FilterOp::Gte, value),
+        DateOp::Lt(value) => one(FilterOp::Lt, value),
+        DateOp::Lte(value) => one(FilterOp::Lte, value),
+        DateOp::In(values) => leaf(
+            field,
+            FilterOp::In,
+            values.iter().map(DateTime::to_rfc3339).collect(),
+        ),
+        DateOp::IsNull(true) => leaf(field, FilterOp::IsNull, Vec::new()),
+        DateOp::IsNull(false) => leaf(field, FilterOp::NotNull, Vec::new()),
+    }
+}
+
+fn uuid_op_filter(field: &str, op: UuidOp) -> ListFilter {
+    match op {
+        UuidOp::Eq(value) => leaf(field, FilterOp::Eq, vec![value.to_string()]),
+        UuidOp::Neq(value) => leaf(field, FilterOp::Neq, vec![value.to_string()]),
+        UuidOp::In(values) => leaf(
+            field,
+            FilterOp::In,
+            values.iter().map(ToString::to_string).collect(),
+        ),
+        UuidOp::IsNull(true) => leaf(field, FilterOp::IsNull, Vec::new()),
+        UuidOp::IsNull(false) => leaf(field, FilterOp::NotNull, Vec::new()),
+    }
+}
+
+/// The nested `and`, `or` and `not` of a filter input.
+fn push_nested<T>(
+    items: &mut Vec<ListFilter>,
+    and: &Option<Vec<T>>,
+    or: &Option<Vec<T>>,
+    not: Option<&T>,
+    convert: impl Fn(&T) -> ListFilter,
+) {
+    if let Some(and) = and {
+        items.push(ListFilter::And(and.iter().map(&convert).collect()));
+    }
+    if let Some(or) = or {
+        items.push(ListFilter::Or(or.iter().map(&convert).collect()));
+    }
+    if let Some(not) = not {
+        items.push(ListFilter::Not(Box::new(convert(not))));
+    }
+}
+
+/// The company of a record, behind `prefix`; no company matches no filter.
+fn related_company_filter(prefix: &str, filter: &CompanyFilterInput) -> ListFilter {
+    let field = |name: &str| format!("{prefix}{name}");
+    let mut items = vec![leaf(&field("id"), FilterOp::NotNull, Vec::new())];
+    push_nested(
+        &mut items,
+        &filter.and,
+        &filter.or,
+        filter.not.as_deref(),
+        |filter| related_company_filter(prefix, filter),
+    );
+    for (name, ops) in [
+        ("id", &filter.id),
+        ("accountOwnerId", &filter.account_owner_id),
+    ] {
+        let ops = ops.iter().flat_map(uuid_ops);
+        items.extend(ops.map(|op| uuid_op_filter(&field(name), op)));
+    }
+    for (name, ops) in [
+        ("createdAt", &filter.created_at),
+        ("updatedAt", &filter.updated_at),
+    ] {
+        let ops = ops.iter().flat_map(date_ops);
+        items.extend(ops.map(|op| date_op_filter(&field(name), op)));
+    }
+    let ops = filter.name.iter().flat_map(string_ops);
+    items.extend(ops.map(|op| string_op_filter(&field("name"), op)));
+    ListFilter::And(items)
+}
+
+/// The person of a record, behind `prefix`; no person matches no filter.
+fn related_person_filter(prefix: &str, filter: &PersonFilterInput) -> ListFilter {
+    let field = |name: &str| format!("{prefix}{name}");
+    let mut items = vec![leaf(&field("id"), FilterOp::NotNull, Vec::new())];
+    push_nested(
+        &mut items,
+        &filter.and,
+        &filter.or,
+        filter.not.as_deref(),
+        |filter| related_person_filter(prefix, filter),
+    );
+    for (name, ops) in [("id", &filter.id), ("companyId", &filter.company_id)] {
+        let ops = ops.iter().flat_map(uuid_ops);
+        items.extend(ops.map(|op| uuid_op_filter(&field(name), op)));
+    }
+    for (name, ops) in [
+        ("createdAt", &filter.created_at),
+        ("updatedAt", &filter.updated_at),
+    ] {
+        let ops = ops.iter().flat_map(date_ops);
+        items.extend(ops.map(|op| date_op_filter(&field(name), op)));
+    }
+    let name = filter.name.as_ref();
+    for (name, ops) in [
+        ("name.firstName", name.and_then(|n| n.first_name.as_ref())),
+        ("name.lastName", name.and_then(|n| n.last_name.as_ref())),
+        (
+            "emails.primaryEmail",
+            filter
+                .emails
+                .as_ref()
+                .and_then(|e| e.primary_email.as_ref()),
+        ),
+        ("jobTitle", filter.job_title.as_ref()),
+    ] {
+        let ops = ops.into_iter().flat_map(string_ops);
+        items.extend(ops.map(|op| string_op_filter(&field(name), op)));
+    }
+    if let Some(company) = &filter.company {
+        items.push(related_company_filter(&field("company."), company));
+    }
+    ListFilter::And(items)
+}
+
+/// `eq` and `neq`, and `in` where the field has always supported it.
+fn push_ids(items: &mut Vec<ListFilter>, field: &str, filter: &Option<UuidFilter>, list: bool) {
+    let Some(filter) = filter else { return };
+    let ids = |ids: &[Uuid]| ids.iter().map(ToString::to_string).collect();
+    if let Some(eq) = filter.eq {
+        items.push(leaf(field, FilterOp::Eq, ids(&[eq])));
+    }
+    if let Some(neq) = filter.neq {
+        items.push(leaf(field, FilterOp::Neq, ids(&[neq])));
+    }
+    if let (true, Some(values)) = (list, &filter.r#in) {
+        items.push(leaf(field, FilterOp::In, ids(values)));
+    }
+}
+
+/// `eq`, `neq` and `ilike`, and `startsWith` where the field supports it.
+fn push_name(
+    items: &mut Vec<ListFilter>,
+    field: &str,
+    filter: &Option<StringFilter>,
+    starts: bool,
+) {
+    let Some(filter) = filter else { return };
+    let mut push = |op, value: &str| items.push(leaf(field, op, vec![value.to_string()]));
+    if let Some(eq) = &filter.eq {
+        push(FilterOp::Eq, eq);
+    }
+    if let Some(neq) = &filter.neq {
+        push(FilterOp::Neq, neq);
+    }
+    if let Some(ilike) = &filter.ilike {
+        push(FilterOp::IContains, ilike.trim_matches('%'));
+    }
+    if let (true, Some(value)) = (starts, &filter.starts_with) {
+        push(FilterOp::IStartsWith, value);
+    }
+}
+
+fn push_dates(items: &mut Vec<ListFilter>, field: &str, filter: &Option<DateTimeFilter>) {
+    let Some(filter) = filter else { return };
+    for (op, value) in [
+        (FilterOp::Eq, filter.eq),
+        (FilterOp::Gte, filter.gte),
+        (FilterOp::Lte, filter.lte),
+    ] {
+        if let Some(value) = value {
+            items.push(leaf(field, op, vec![value.to_rfc3339()]));
         }
     }
-    if let Some(or) = filter.or.as_ref() {
-        if !or
-            .iter()
-            .any(|filter| person_filter_matches(person, filter, companies))
-        {
-            return false;
+}
+
+fn company_filter(filter: &CompanyFilterInput) -> ListFilter {
+    let mut items = Vec::new();
+    push_ids(&mut items, "id", &filter.id, true);
+    push_name(&mut items, "name", &filter.name, true);
+    ListFilter::And(items)
+}
+
+fn opportunity_filter(filter: &OpportunityFilterInput) -> ListFilter {
+    let mut items = Vec::new();
+    push_nested(
+        &mut items,
+        &filter.and,
+        &filter.or,
+        filter.not.as_deref(),
+        opportunity_filter,
+    );
+    push_ids(&mut items, "id", &filter.id, true);
+    push_name(&mut items, "name", &filter.name, true);
+    if let Some(stage) = &filter.stage {
+        let one = |op, stage: OpportunityStage| leaf("stage", op, vec![stage.as_str().into()]);
+        items.extend(stage.eq.map(|stage| one(FilterOp::Eq, stage)));
+        items.extend(stage.neq.map(|stage| one(FilterOp::Neq, stage)));
+        if let Some(list) = &stage.r#in {
+            let list = list.iter().map(|stage| stage.as_str().into()).collect();
+            items.push(leaf("stage", FilterOp::In, list));
         }
     }
-    if let Some(not) = filter.not.as_ref() {
-        if person_filter_matches(person, not, companies) {
-            return false;
+    push_dates(&mut items, "closeDate", &filter.close_date);
+    push_ids(&mut items, "companyId", &filter.company_id, false);
+    if let Some(company) = &filter.company {
+        items.push(related_company_filter("company.", company));
+    }
+    for (field, ids) in [
+        ("pointOfContactId", &filter.point_of_contact_id),
+        ("ownerId", &filter.owner_id),
+    ] {
+        if let Some(eq) = ids.as_ref().and_then(|ids| ids.eq) {
+            items.push(leaf(field, FilterOp::Eq, vec![eq.to_string()]));
         }
     }
-    if let Some(id) = &filter.id {
-        if !uuid_op_matches(&uuid_ops(id), Some(person.id)) {
-            return false;
-        }
+    if let Some(person) = &filter.point_of_contact {
+        items.push(related_person_filter("pointOfContact.", person));
     }
-    if let Some(created_at) = &filter.created_at {
-        if !date_op_matches(&date_ops(created_at), Some(person.created_at)) {
-            return false;
-        }
-    }
-    if let Some(updated_at) = &filter.updated_at {
-        if !date_op_matches(&date_ops(updated_at), Some(person.updated_at)) {
-            return false;
-        }
-    }
-    if let Some(name) = &filter.name {
-        if let Some(first_name) = &name.first_name {
-            if !string_op_matches(&string_ops(first_name), Some(&person.name.first_name)) {
-                return false;
-            }
-        }
-        if let Some(last_name) = &name.last_name {
-            if !string_op_matches(&string_ops(last_name), Some(&person.name.last_name)) {
-                return false;
-            }
-        }
-    }
-    if let Some(emails) = &filter.emails {
-        if let Some(primary_email) = &emails.primary_email {
-            if !string_op_matches(
-                &string_ops(primary_email),
-                Some(&person.emails.primary_email),
-            ) {
-                return false;
-            }
-        }
-    }
-    if let Some(job_title) = &filter.job_title {
-        if !string_op_matches(&string_ops(job_title), person.job_title.as_deref()) {
-            return false;
-        }
-    }
-    if let Some(company_id) = &filter.company_id {
-        if !uuid_op_matches(&uuid_ops(company_id), person.company_id) {
-            return false;
-        }
-    }
-    if let Some(company_filter) = &filter.company {
-        let Some(company_id) = person.company_id else {
-            return false;
+    ListFilter::And(items)
+}
+
+fn task_filter(filter: &TaskFilterInput) -> ListFilter {
+    let mut items = Vec::new();
+    push_nested(
+        &mut items,
+        &filter.and,
+        &filter.or,
+        filter.not.as_deref(),
+        task_filter,
+    );
+    push_ids(&mut items, "id", &filter.id, false);
+    push_name(&mut items, "title", &filter.title, false);
+    if let Some(status) = &filter.status {
+        // Not `or_empty`: a task without a status has none of these.
+        let one = |op, values: Vec<TaskStatus>| ListFilter::Leaf {
+            field: "status".to_string(),
+            op,
+            values: values.iter().map(|status| status.as_str().into()).collect(),
+            or_empty: false,
         };
-        let Some(company) = companies.get(&company_id) else {
-            return false;
-        };
-        if !company_filter_matches(company, company_filter) {
-            return false;
+        items.extend(status.eq.map(|status| one(FilterOp::Eq, vec![status])));
+        items.extend(status.neq.map(|status| one(FilterOp::Neq, vec![status])));
+        if let Some(list) = &status.r#in {
+            items.push(one(FilterOp::In, list.clone()));
         }
     }
-    true
+    push_dates(&mut items, "dueAt", &filter.due_at);
+    push_ids(&mut items, "assigneeId", &filter.assignee_id, false);
+    ListFilter::And(items)
+}
+
+fn note_filter(filter: &NoteFilterInput) -> ListFilter {
+    let mut items = Vec::new();
+    push_nested(
+        &mut items,
+        &filter.and,
+        &filter.or,
+        filter.not.as_deref(),
+        note_filter,
+    );
+    push_ids(&mut items, "id", &filter.id, false);
+    push_name(&mut items, "title", &filter.title, false);
+    ListFilter::And(items)
+}
+
+fn task_target_filter(filter: &TaskTargetFilterInput) -> ListFilter {
+    let mut items = Vec::new();
+    push_ids(&mut items, "id", &filter.id, true);
+    push_ids(&mut items, "taskId", &filter.task_id, true);
+    push_ids(
+        &mut items,
+        "targetCompanyId",
+        &filter.target_company_id,
+        true,
+    );
+    push_ids(
+        &mut items,
+        "targetOpportunityId",
+        &filter.target_opportunity_id,
+        true,
+    );
+    push_ids(&mut items, "targetPersonId", &filter.target_person_id, true);
+    ListFilter::And(items)
+}
+
+fn note_target_filter(filter: &NoteTargetFilterInput) -> ListFilter {
+    let mut items = Vec::new();
+    push_ids(&mut items, "id", &filter.id, true);
+    push_ids(&mut items, "noteId", &filter.note_id, true);
+    push_ids(
+        &mut items,
+        "targetCompanyId",
+        &filter.target_company_id,
+        true,
+    );
+    push_ids(
+        &mut items,
+        "targetOpportunityId",
+        &filter.target_opportunity_id,
+        true,
+    );
+    push_ids(&mut items, "targetPersonId", &filter.target_person_id, true);
+    ListFilter::And(items)
 }
 
 fn custom_record_values(
@@ -2483,344 +2495,6 @@ fn apply_member_role(
     if let Some(role) = role_id.and_then(|id| roles.get(&id)) {
         member.roles = Some(vec![role.clone()]);
     }
-}
-
-fn opportunity_needs_companies(filter: &OpportunityFilterInput) -> bool {
-    filter.company.is_some()
-        || filter
-            .point_of_contact
-            .as_ref()
-            .is_some_and(|person| person.company.is_some())
-        || filter
-            .and
-            .as_ref()
-            .is_some_and(|items| items.iter().any(opportunity_needs_companies))
-        || filter
-            .or
-            .as_ref()
-            .is_some_and(|items| items.iter().any(opportunity_needs_companies))
-        || filter
-            .not
-            .as_ref()
-            .is_some_and(|item| opportunity_needs_companies(item))
-}
-
-fn opportunity_needs_people(filter: &OpportunityFilterInput) -> bool {
-    filter.point_of_contact.is_some()
-        || filter
-            .and
-            .as_ref()
-            .is_some_and(|items| items.iter().any(opportunity_needs_people))
-        || filter
-            .or
-            .as_ref()
-            .is_some_and(|items| items.iter().any(opportunity_needs_people))
-        || filter
-            .not
-            .as_ref()
-            .is_some_and(|item| opportunity_needs_people(item))
-}
-
-fn opportunity_matches(
-    opportunity: &Opportunity,
-    filter: &OpportunityFilterInput,
-    companies: &HashMap<Uuid, Company>,
-    people: &HashMap<Uuid, Person>,
-) -> bool {
-    if let Some(and) = filter.and.as_ref() {
-        if !and
-            .iter()
-            .all(|f| opportunity_matches(opportunity, f, companies, people))
-        {
-            return false;
-        }
-    }
-    if let Some(or) = filter.or.as_ref() {
-        if !or
-            .iter()
-            .any(|f| opportunity_matches(opportunity, f, companies, people))
-        {
-            return false;
-        }
-    }
-    if let Some(not) = filter.not.as_ref() {
-        if opportunity_matches(opportunity, not, companies, people) {
-            return false;
-        }
-    }
-    if let Some(id) = filter.id.as_ref() {
-        if let Some(eq) = id.eq {
-            if opportunity.id != eq {
-                return false;
-            }
-        }
-        if let Some(neq) = id.neq {
-            if opportunity.id == neq {
-                return false;
-            }
-        }
-        if let Some(list) = id.r#in.as_ref() {
-            if !list.contains(&opportunity.id) {
-                return false;
-            }
-        }
-    }
-    if let Some(name) = filter.name.as_ref() {
-        let value = opportunity.name.as_deref().unwrap_or_default();
-        if let Some(eq) = name.eq.as_deref() {
-            if value != eq {
-                return false;
-            }
-        }
-        if let Some(neq) = name.neq.as_deref() {
-            if value == neq {
-                return false;
-            }
-        }
-        if let Some(like) = name.ilike.as_deref() {
-            let needle = like.trim_matches('%').to_lowercase();
-            if !value.to_lowercase().contains(&needle) {
-                return false;
-            }
-        }
-        if let Some(starts_with) = name.starts_with.as_deref() {
-            if !value
-                .to_lowercase()
-                .starts_with(&starts_with.to_lowercase())
-            {
-                return false;
-            }
-        }
-    }
-    if let Some(stage) = filter.stage.as_ref() {
-        if let Some(eq) = stage.eq {
-            if opportunity.stage != eq {
-                return false;
-            }
-        }
-        if let Some(neq) = stage.neq {
-            if opportunity.stage == neq {
-                return false;
-            }
-        }
-        if let Some(list) = stage.r#in.as_ref() {
-            if !list.contains(&opportunity.stage) {
-                return false;
-            }
-        }
-    }
-    if let Some(close_date) = filter.close_date.as_ref() {
-        if let Some(eq) = close_date.eq {
-            if opportunity.close_date != Some(eq) {
-                return false;
-            }
-        }
-        if let Some(gte) = close_date.gte {
-            if opportunity.close_date.is_none_or(|date| date < gte) {
-                return false;
-            }
-        }
-        if let Some(lte) = close_date.lte {
-            if opportunity.close_date.is_none_or(|date| date > lte) {
-                return false;
-            }
-        }
-    }
-    if let Some(company_id) = filter.company_id.as_ref() {
-        if let Some(eq) = company_id.eq {
-            if opportunity.company_id != Some(eq) {
-                return false;
-            }
-        }
-        if let Some(neq) = company_id.neq {
-            if opportunity.company_id == Some(neq) {
-                return false;
-            }
-        }
-    }
-    if let Some(company_filter) = filter.company.as_ref() {
-        let Some(company_id) = opportunity.company_id else {
-            return false;
-        };
-        let Some(company) = companies.get(&company_id) else {
-            return false;
-        };
-        if !company_filter_matches(company, company_filter) {
-            return false;
-        }
-    }
-    if let Some(contact) = filter.point_of_contact_id.as_ref() {
-        if let Some(eq) = contact.eq {
-            if opportunity.point_of_contact_id != Some(eq) {
-                return false;
-            }
-        }
-    }
-    if let Some(person_filter) = filter.point_of_contact.as_ref() {
-        let Some(person_id) = opportunity.point_of_contact_id else {
-            return false;
-        };
-        let Some(person) = people.get(&person_id) else {
-            return false;
-        };
-        if !person_filter_matches(person, person_filter, companies) {
-            return false;
-        }
-    }
-    if let Some(owner) = filter.owner_id.as_ref() {
-        if let Some(eq) = owner.eq {
-            if opportunity.owner_id != Some(eq) {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-fn task_matches(task: &Task, filter: &TaskFilterInput) -> bool {
-    if let Some(and) = filter.and.as_ref() {
-        if !and.iter().all(|f| task_matches(task, f)) {
-            return false;
-        }
-    }
-    if let Some(or) = filter.or.as_ref() {
-        if !or.iter().any(|f| task_matches(task, f)) {
-            return false;
-        }
-    }
-    if let Some(not) = filter.not.as_ref() {
-        if task_matches(task, not) {
-            return false;
-        }
-    }
-    if let Some(id) = filter.id.as_ref() {
-        if let Some(eq) = id.eq {
-            if task.id != eq {
-                return false;
-            }
-        }
-        if let Some(neq) = id.neq {
-            if task.id == neq {
-                return false;
-            }
-        }
-    }
-    if let Some(title) = filter.title.as_ref() {
-        let value = task.title.as_deref().unwrap_or_default();
-        if let Some(eq) = title.eq.as_deref() {
-            if value != eq {
-                return false;
-            }
-        }
-        if let Some(neq) = title.neq.as_deref() {
-            if value == neq {
-                return false;
-            }
-        }
-        if let Some(like) = title.ilike.as_deref() {
-            let needle = like.trim_matches('%').to_lowercase();
-            if !value.to_lowercase().contains(&needle) {
-                return false;
-            }
-        }
-    }
-    if let Some(status) = filter.status.as_ref() {
-        if let Some(eq) = status.eq {
-            if task.status != Some(eq) {
-                return false;
-            }
-        }
-        if let Some(neq) = status.neq {
-            if task.status == Some(neq) {
-                return false;
-            }
-        }
-        if let Some(list) = status.r#in.as_ref() {
-            if task.status.is_none_or(|status| !list.contains(&status)) {
-                return false;
-            }
-        }
-    }
-    if let Some(due_at) = filter.due_at.as_ref() {
-        if let Some(eq) = due_at.eq {
-            if task.due_at != Some(eq) {
-                return false;
-            }
-        }
-        if let Some(gte) = due_at.gte {
-            if task.due_at.is_none_or(|date| date < gte) {
-                return false;
-            }
-        }
-        if let Some(lte) = due_at.lte {
-            if task.due_at.is_none_or(|date| date > lte) {
-                return false;
-            }
-        }
-    }
-    if let Some(assignee) = filter.assignee_id.as_ref() {
-        if let Some(eq) = assignee.eq {
-            if task.assignee_id != Some(eq) {
-                return false;
-            }
-        }
-        if let Some(neq) = assignee.neq {
-            if task.assignee_id == Some(neq) {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-fn note_matches(note: &Note, filter: &NoteFilterInput) -> bool {
-    if let Some(and) = filter.and.as_ref() {
-        if !and.iter().all(|f| note_matches(note, f)) {
-            return false;
-        }
-    }
-    if let Some(or) = filter.or.as_ref() {
-        if !or.iter().any(|f| note_matches(note, f)) {
-            return false;
-        }
-    }
-    if let Some(not) = filter.not.as_ref() {
-        if note_matches(note, not) {
-            return false;
-        }
-    }
-    if let Some(id) = filter.id.as_ref() {
-        if let Some(eq) = id.eq {
-            if note.id != eq {
-                return false;
-            }
-        }
-        if let Some(neq) = id.neq {
-            if note.id == neq {
-                return false;
-            }
-        }
-    }
-    if let Some(title) = filter.title.as_ref() {
-        let value = note.title.as_deref().unwrap_or_default();
-        if let Some(eq) = title.eq.as_deref() {
-            if value != eq {
-                return false;
-            }
-        }
-        if let Some(neq) = title.neq.as_deref() {
-            if value == neq {
-                return false;
-            }
-        }
-        if let Some(like) = title.ilike.as_deref() {
-            let needle = like.trim_matches('%').to_lowercase();
-            if !value.to_lowercase().contains(&needle) {
-                return false;
-            }
-        }
-    }
-    true
 }
 
 fn string_filter_matches(value: &str, filter: &StringFilter) -> bool {
@@ -3115,54 +2789,6 @@ fn sort_workspace_members(
     });
 }
 
-fn company_matches(company: &Company, filter: &CompanyFilterInput) -> bool {
-    if let Some(id) = filter.id.as_ref() {
-        if let Some(eq) = id.eq {
-            if company.id != eq {
-                return false;
-            }
-        }
-        if let Some(neq) = id.neq {
-            if company.id == neq {
-                return false;
-            }
-        }
-        if let Some(list) = id.r#in.as_ref() {
-            if !list.contains(&company.id) {
-                return false;
-            }
-        }
-    }
-    if let Some(name) = filter.name.as_ref() {
-        let value = company.name.as_deref().unwrap_or_default();
-        if let Some(eq) = name.eq.as_deref() {
-            if value != eq {
-                return false;
-            }
-        }
-        if let Some(neq) = name.neq.as_deref() {
-            if value == neq {
-                return false;
-            }
-        }
-        if let Some(like) = name.ilike.as_deref() {
-            let needle = like.trim_matches('%').to_lowercase();
-            if !value.to_lowercase().contains(&needle) {
-                return false;
-            }
-        }
-        if let Some(starts_with) = name.starts_with.as_deref() {
-            if !value
-                .to_lowercase()
-                .starts_with(&starts_with.to_lowercase())
-            {
-                return false;
-            }
-        }
-    }
-    true
-}
-
 #[ComplexObject]
 impl TaskGql {
     #[allow(clippy::too_many_arguments)]
@@ -3177,49 +2803,37 @@ impl TaskGql {
         filter: Option<TaskTargetFilterInput>,
         order_by: Option<Vec<serde_json::Value>>,
     ) -> async_graphql::Result<TaskTargetConnection> {
-        let order = json_order_terms(order_by.as_deref().unwrap_or_default());
         let auth = require_data_capability(ctx, DataCapability::Read).await?;
         let filter = filter.unwrap_or_default();
-        let mut targets = state(ctx)
+        let query = list_query(
+            ListFilter::And(vec![
+                leaf("taskId", FilterOp::Eq, vec![self.id.to_string()]),
+                task_target_filter(&filter),
+            ]),
+            order_by.as_deref(),
+            first,
+            last,
+            offset,
+            before.as_deref(),
+            after.as_deref(),
+            1000,
+        )?;
+        let page = state(ctx)
             .db
-            .list_task_targets(auth.workspace_id, Some(self.id), None, None, None)
+            .task_targets_page(auth.workspace_id, &query)
             .await
             .map_err(|e| gql_err(AppError::Internal(e)))?;
-        targets.retain(|target| {
-            uuid_filter_matches(&filter.id, target.id)
-                && uuid_filter_matches(&filter.task_id, target.task_id)
-                && option_uuid_filter_matches(&filter.target_company_id, target.target_company_id)
-                && option_uuid_filter_matches(
-                    &filter.target_opportunity_id,
-                    target.target_opportunity_id,
-                )
-                && option_uuid_filter_matches(&filter.target_person_id, target.target_person_id)
-        });
-        if order.iter().any(|term| {
-            term.field.starts_with("task.")
-                || term.field.starts_with("targetCompany.")
-                || term.field.starts_with("targetOpportunity.")
-                || term.field.starts_with("targetPerson.")
-        }) {
-            sort_task_targets_with_relations(state(ctx), auth.workspace_id, &mut targets, &order)
-                .await?;
-        } else {
-            sort_task_targets(&mut targets, &order);
-        }
-        let total = targets.len() as i64;
-        let (targets, page_info) =
-            paginate_targets(targets, first, last, offset, before, after, |t| t.id)?;
-        let edges = targets
-            .into_iter()
-            .map(|node| TaskTargetEdge {
-                cursor: Cursor(crate::rest::encode_cursor(node.id)),
-                node: node.into(),
-            })
-            .collect();
         Ok(TaskTargetConnection {
-            total_count: Some(total),
-            edges,
-            page_info,
+            total_count: Some(page.total),
+            page_info: crate::rest::page_info(&page),
+            edges: page
+                .rows
+                .into_iter()
+                .map(|node| TaskTargetEdge {
+                    cursor: Cursor(crate::rest::encode_cursor(node.id)),
+                    node: node.into(),
+                })
+                .collect(),
         })
     }
 }
@@ -3238,49 +2852,37 @@ impl NoteGql {
         filter: Option<NoteTargetFilterInput>,
         order_by: Option<Vec<serde_json::Value>>,
     ) -> async_graphql::Result<NoteTargetConnection> {
-        let order = json_order_terms(order_by.as_deref().unwrap_or_default());
         let auth = require_data_capability(ctx, DataCapability::Read).await?;
         let filter = filter.unwrap_or_default();
-        let mut targets = state(ctx)
+        let query = list_query(
+            ListFilter::And(vec![
+                leaf("noteId", FilterOp::Eq, vec![self.id.to_string()]),
+                note_target_filter(&filter),
+            ]),
+            order_by.as_deref(),
+            first,
+            last,
+            offset,
+            before.as_deref(),
+            after.as_deref(),
+            1000,
+        )?;
+        let page = state(ctx)
             .db
-            .list_note_targets(auth.workspace_id, Some(self.id), None, None, None)
+            .note_targets_page(auth.workspace_id, &query)
             .await
             .map_err(|e| gql_err(AppError::Internal(e)))?;
-        targets.retain(|target| {
-            uuid_filter_matches(&filter.id, target.id)
-                && uuid_filter_matches(&filter.note_id, target.note_id)
-                && option_uuid_filter_matches(&filter.target_company_id, target.target_company_id)
-                && option_uuid_filter_matches(
-                    &filter.target_opportunity_id,
-                    target.target_opportunity_id,
-                )
-                && option_uuid_filter_matches(&filter.target_person_id, target.target_person_id)
-        });
-        if order.iter().any(|term| {
-            term.field.starts_with("note.")
-                || term.field.starts_with("targetCompany.")
-                || term.field.starts_with("targetOpportunity.")
-                || term.field.starts_with("targetPerson.")
-        }) {
-            sort_note_targets_with_relations(state(ctx), auth.workspace_id, &mut targets, &order)
-                .await?;
-        } else {
-            sort_note_targets(&mut targets, &order);
-        }
-        let total = targets.len() as i64;
-        let (targets, page_info) =
-            paginate_targets(targets, first, last, offset, before, after, |t| t.id)?;
-        let edges = targets
-            .into_iter()
-            .map(|node| NoteTargetEdge {
-                cursor: Cursor(crate::rest::encode_cursor(node.id)),
-                node: node.into(),
-            })
-            .collect();
         Ok(NoteTargetConnection {
-            total_count: Some(total),
-            edges,
-            page_info,
+            total_count: Some(page.total),
+            page_info: crate::rest::page_info(&page),
+            edges: page
+                .rows
+                .into_iter()
+                .map(|node| NoteTargetEdge {
+                    cursor: Cursor(crate::rest::encode_cursor(node.id)),
+                    node: node.into(),
+                })
+                .collect(),
         })
     }
 }
@@ -3401,66 +3003,6 @@ fn uuid_filter_matches(filter: &Option<UuidFilter>, value: Uuid) -> bool {
         }
         None => true,
     }
-}
-
-fn option_uuid_filter_matches(filter: &Option<UuidFilter>, value: Option<Uuid>) -> bool {
-    match filter {
-        Some(filter) => {
-            filter.eq.is_none_or(|eq| value == Some(eq))
-                && filter.neq.is_none_or(|neq| value != Some(neq))
-                && filter
-                    .r#in
-                    .as_ref()
-                    .is_none_or(|list| value.is_some_and(|value| list.contains(&value)))
-        }
-        None => true,
-    }
-}
-
-fn paginate_targets<T: Clone>(
-    mut all: Vec<T>,
-    first: Option<i64>,
-    last: Option<i64>,
-    offset: Option<i64>,
-    before: Option<String>,
-    after: Option<String>,
-    id_of: impl Fn(&T) -> Uuid,
-) -> async_graphql::Result<(Vec<T>, PageInfo)> {
-    let limit = first.or(last).unwrap_or(20).clamp(1, 1000) as usize;
-    let offset = offset.unwrap_or(0).max(0) as usize;
-    let starting_after = after
-        .as_deref()
-        .map(crate::rest::decode_cursor)
-        .transpose()
-        .map_err(gql_err)?;
-    let ending_before = before
-        .as_deref()
-        .map(crate::rest::decode_cursor)
-        .transpose()
-        .map_err(gql_err)?;
-    if let Some(after) = starting_after {
-        if let Some(index) = all.iter().position(|item| id_of(item) == after) {
-            all.drain(..=index);
-        }
-    }
-    if let Some(before) = ending_before {
-        if let Some(index) = all.iter().position(|item| id_of(item) == before) {
-            all.truncate(index);
-        }
-    }
-    let start = offset.min(all.len());
-    let end = (start + limit).min(all.len());
-    let page_info = PageInfo {
-        has_next_page: end < all.len(),
-        has_previous_page: start > 0 || starting_after.is_some(),
-        start_cursor: all
-            .get(start)
-            .map(|item| crate::rest::encode_cursor(id_of(item))),
-        end_cursor: all
-            .get(end.saturating_sub(1))
-            .map(|item| crate::rest::encode_cursor(id_of(item))),
-    };
-    Ok((all[start..end].to_vec(), page_info))
 }
 
 fn gql_err(error: AppError) -> async_graphql::Error {
@@ -4233,79 +3775,33 @@ impl QueryRoot {
         order_by: Option<Vec<serde_json::Value>>,
     ) -> async_graphql::Result<CompanyConnection> {
         let auth = require_data_capability(ctx, DataCapability::Read).await?;
-        let order = json_order_terms(order_by.as_deref().unwrap_or_default());
-        let (mut all, _) = state(ctx)
+        let filter = filter.unwrap_or_default();
+        let query = list_query(
+            company_filter(&filter),
+            order_by.as_deref(),
+            first,
+            last,
+            offset,
+            before.as_deref(),
+            after.as_deref(),
+            state(ctx).config.max_page_size,
+        )?;
+        let page = state(ctx)
             .db
-            .list_companies(auth.workspace_id, 10_000, 0)
+            .companies_page(auth.workspace_id, &query)
             .await
             .map_err(|e| gql_err(AppError::Internal(e)))?;
-        let filter = filter.unwrap_or_default();
-        all.retain(|company| company_matches(company, &filter));
-        if order
-            .iter()
-            .any(|term| term.field.starts_with("accountOwner."))
-        {
-            let members = workspace_member_map(state(ctx), auth.workspace_id).await?;
-            sort_companies_related(&mut all, &order, &members);
-        } else {
-            sort_companies(&mut all, &order);
-        }
-
-        let total = all.len() as i64;
-        let limit = first
-            .or(last)
-            .unwrap_or(20)
-            .clamp(1, state(ctx).config.max_page_size) as usize;
-        let offset = offset.unwrap_or(0).max(0) as usize;
-
-        let starting_after = after
-            .as_deref()
-            .map(crate::rest::decode_cursor)
-            .transpose()
-            .map_err(gql_err)?;
-        let ending_before = before
-            .as_deref()
-            .map(crate::rest::decode_cursor)
-            .transpose()
-            .map_err(gql_err)?;
-
-        if let Some(after) = starting_after {
-            if let Some(index) = all.iter().position(|company| company.id == after) {
-                all.drain(..=index);
-            }
-        }
-        if let Some(before) = ending_before {
-            if let Some(index) = all.iter().position(|company| company.id == before) {
-                all.truncate(index);
-            }
-        }
-
-        let start = offset.min(all.len());
-        let end = (start + limit).min(all.len());
-        let has_next_page = end < all.len();
-        let has_previous_page = start > 0 || starting_after.is_some();
-        let edges = all[start..end]
-            .iter()
-            .cloned()
-            .map(|company| CompanyEdge {
-                cursor: Cursor(crate::rest::encode_cursor(company.id)),
-                node: company,
-            })
-            .collect();
-
         Ok(CompanyConnection {
-            total_count: Some(total),
-            edges,
-            page_info: PageInfo {
-                has_next_page,
-                has_previous_page,
-                start_cursor: all
-                    .get(start)
-                    .map(|company| crate::rest::encode_cursor(company.id)),
-                end_cursor: all
-                    .get(end.saturating_sub(1))
-                    .map(|company| crate::rest::encode_cursor(company.id)),
-            },
+            total_count: Some(page.total),
+            page_info: crate::rest::page_info(&page),
+            edges: page
+                .rows
+                .into_iter()
+                .map(|node| CompanyEdge {
+                    cursor: Cursor(crate::rest::encode_cursor(node.id)),
+                    node,
+                })
+                .collect(),
         })
     }
 
@@ -4320,14 +3816,12 @@ impl QueryRoot {
                 "company requires a non-empty filter".to_string(),
             )));
         }
-        let (companies, _) = state(ctx)
+        let page = state(ctx)
             .db
-            .list_companies(auth.workspace_id, 10_000, 0)
+            .companies_page(auth.workspace_id, &first_match(company_filter(&filter)))
             .await
             .map_err(|e| gql_err(AppError::Internal(e)))?;
-        Ok(companies
-            .into_iter()
-            .find(|company| company_matches(company, &filter)))
+        Ok(page.rows.into_iter().next())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4343,101 +3837,33 @@ impl QueryRoot {
         order_by: Option<Vec<serde_json::Value>>,
     ) -> async_graphql::Result<OpportunityConnection> {
         let auth = require_data_capability(ctx, DataCapability::Read).await?;
-        let order = json_order_terms(order_by.as_deref().unwrap_or_default());
-        let (mut all, _) = state(ctx)
+        let filter = filter.unwrap_or_default();
+        let query = list_query(
+            opportunity_filter(&filter),
+            order_by.as_deref(),
+            first,
+            last,
+            offset,
+            before.as_deref(),
+            after.as_deref(),
+            state(ctx).config.max_page_size,
+        )?;
+        let page = state(ctx)
             .db
-            .list_opportunities(auth.workspace_id, 10_000, 0)
+            .opportunities_page(auth.workspace_id, &query)
             .await
             .map_err(|e| gql_err(AppError::Internal(e)))?;
-        let filter = filter.unwrap_or_default();
-        let companies = if opportunity_needs_companies(&filter)
-            || order_uses_prefix(&order, "company.")
-            || order_uses_prefix(&order, "pointOfContact.")
-        {
-            let (companies, _) = state(ctx)
-                .db
-                .list_companies(auth.workspace_id, 10_000, 0)
-                .await
-                .map_err(|e| gql_err(AppError::Internal(e)))?;
-            companies
-                .into_iter()
-                .map(|company| (company.id, company))
-                .collect()
-        } else {
-            HashMap::new()
-        };
-        let people =
-            if opportunity_needs_people(&filter) || order_uses_prefix(&order, "pointOfContact.") {
-                state(ctx)
-                    .db
-                    .list_persons_page(auth.workspace_id, 10_000, 0, None, None, &[], None)
-                    .await
-                    .map_err(|e| gql_err(AppError::Internal(e)))?
-                    .persons
-                    .into_iter()
-                    .map(|person| (person.id, person))
-                    .collect()
-            } else {
-                HashMap::new()
-            };
-        all.retain(|opportunity| opportunity_matches(opportunity, &filter, &companies, &people));
-        sort_opportunities_related(&mut all, &order, &companies, &people);
-
-        let total = all.len() as i64;
-        let limit = first
-            .or(last)
-            .unwrap_or(20)
-            .clamp(1, state(ctx).config.max_page_size) as usize;
-        let offset = offset.unwrap_or(0).max(0) as usize;
-
-        let starting_after = after
-            .as_deref()
-            .map(crate::rest::decode_cursor)
-            .transpose()
-            .map_err(gql_err)?;
-        let ending_before = before
-            .as_deref()
-            .map(crate::rest::decode_cursor)
-            .transpose()
-            .map_err(gql_err)?;
-
-        if let Some(after) = starting_after {
-            if let Some(index) = all.iter().position(|opportunity| opportunity.id == after) {
-                all.drain(..=index);
-            }
-        }
-        if let Some(before) = ending_before {
-            if let Some(index) = all.iter().position(|opportunity| opportunity.id == before) {
-                all.truncate(index);
-            }
-        }
-
-        let start = offset.min(all.len());
-        let end = (start + limit).min(all.len());
-        let has_next_page = end < all.len();
-        let has_previous_page = start > 0 || starting_after.is_some();
-        let edges = all[start..end]
-            .iter()
-            .cloned()
-            .map(|opportunity| OpportunityEdge {
-                cursor: Cursor(crate::rest::encode_cursor(opportunity.id)),
-                node: opportunity,
-            })
-            .collect();
-
         Ok(OpportunityConnection {
-            total_count: Some(total),
-            edges,
-            page_info: PageInfo {
-                has_next_page,
-                has_previous_page,
-                start_cursor: all
-                    .get(start)
-                    .map(|opportunity| crate::rest::encode_cursor(opportunity.id)),
-                end_cursor: all
-                    .get(end.saturating_sub(1))
-                    .map(|opportunity| crate::rest::encode_cursor(opportunity.id)),
-            },
+            total_count: Some(page.total),
+            page_info: crate::rest::page_info(&page),
+            edges: page
+                .rows
+                .into_iter()
+                .map(|node| OpportunityEdge {
+                    cursor: Cursor(crate::rest::encode_cursor(node.id)),
+                    node,
+                })
+                .collect(),
         })
     }
 
@@ -4447,40 +3873,12 @@ impl QueryRoot {
         filter: OpportunityFilterInput,
     ) -> async_graphql::Result<Option<Opportunity>> {
         let auth = require_data_capability(ctx, DataCapability::Read).await?;
-        let (opportunities, _) = state(ctx)
+        let page = state(ctx)
             .db
-            .list_opportunities(auth.workspace_id, 10_000, 0)
+            .opportunities_page(auth.workspace_id, &first_match(opportunity_filter(&filter)))
             .await
             .map_err(|e| gql_err(AppError::Internal(e)))?;
-        let companies = if opportunity_needs_companies(&filter) {
-            let (companies, _) = state(ctx)
-                .db
-                .list_companies(auth.workspace_id, 10_000, 0)
-                .await
-                .map_err(|e| gql_err(AppError::Internal(e)))?;
-            companies
-                .into_iter()
-                .map(|company| (company.id, company))
-                .collect()
-        } else {
-            HashMap::new()
-        };
-        let people = if opportunity_needs_people(&filter) {
-            state(ctx)
-                .db
-                .list_persons_page(auth.workspace_id, 10_000, 0, None, None, &[], None)
-                .await
-                .map_err(|e| gql_err(AppError::Internal(e)))?
-                .persons
-                .into_iter()
-                .map(|person| (person.id, person))
-                .collect()
-        } else {
-            HashMap::new()
-        };
-        Ok(opportunities
-            .into_iter()
-            .find(|opportunity| opportunity_matches(opportunity, &filter, &companies, &people)))
+        Ok(page.rows.into_iter().next())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4496,74 +3894,33 @@ impl QueryRoot {
         order_by: Option<Vec<serde_json::Value>>,
     ) -> async_graphql::Result<TaskConnection> {
         let auth = require_data_capability(ctx, DataCapability::Read).await?;
-        let order = json_order_terms(order_by.as_deref().unwrap_or_default());
-        let (mut all, _) = state(ctx)
+        let filter = filter.unwrap_or_default();
+        let query = list_query(
+            task_filter(&filter),
+            order_by.as_deref(),
+            first,
+            last,
+            offset,
+            before.as_deref(),
+            after.as_deref(),
+            state(ctx).config.max_page_size,
+        )?;
+        let page = state(ctx)
             .db
-            .list_tasks(auth.workspace_id, 10_000, 0)
+            .tasks_page(auth.workspace_id, &query)
             .await
             .map_err(|e| gql_err(AppError::Internal(e)))?;
-        let filter = filter.unwrap_or_default();
-        all.retain(|task| task_matches(task, &filter));
-        if order.iter().any(|term| term.field.starts_with("assignee.")) {
-            let members = workspace_member_map(state(ctx), auth.workspace_id).await?;
-            sort_tasks_related(&mut all, &order, &members);
-        } else {
-            sort_tasks(&mut all, &order);
-        }
-
-        let total = all.len() as i64;
-        let limit = first
-            .or(last)
-            .unwrap_or(20)
-            .clamp(1, state(ctx).config.max_page_size) as usize;
-        let offset = offset.unwrap_or(0).max(0) as usize;
-        let starting_after = after
-            .as_deref()
-            .map(crate::rest::decode_cursor)
-            .transpose()
-            .map_err(gql_err)?;
-        let ending_before = before
-            .as_deref()
-            .map(crate::rest::decode_cursor)
-            .transpose()
-            .map_err(gql_err)?;
-        if let Some(after) = starting_after {
-            if let Some(index) = all.iter().position(|task| task.id == after) {
-                all.drain(..=index);
-            }
-        }
-        if let Some(before) = ending_before {
-            if let Some(index) = all.iter().position(|task| task.id == before) {
-                all.truncate(index);
-            }
-        }
-
-        let start = offset.min(all.len());
-        let end = (start + limit).min(all.len());
-        let has_next_page = end < all.len();
-        let has_previous_page = start > 0 || starting_after.is_some();
-        let edges = all[start..end]
-            .iter()
-            .cloned()
-            .map(|task| TaskEdge {
-                cursor: Cursor(crate::rest::encode_cursor(task.id)),
-                node: task.into(),
-            })
-            .collect();
-
         Ok(TaskConnection {
-            total_count: Some(total),
-            edges,
-            page_info: PageInfo {
-                has_next_page,
-                has_previous_page,
-                start_cursor: all
-                    .get(start)
-                    .map(|task| crate::rest::encode_cursor(task.id)),
-                end_cursor: all
-                    .get(end.saturating_sub(1))
-                    .map(|task| crate::rest::encode_cursor(task.id)),
-            },
+            total_count: Some(page.total),
+            page_info: crate::rest::page_info(&page),
+            edges: page
+                .rows
+                .into_iter()
+                .map(|node| TaskEdge {
+                    cursor: Cursor(crate::rest::encode_cursor(node.id)),
+                    node: node.into(),
+                })
+                .collect(),
         })
     }
 
@@ -4579,49 +3936,34 @@ impl QueryRoot {
         filter: Option<TaskTargetFilterInput>,
         order_by: Option<Vec<serde_json::Value>>,
     ) -> async_graphql::Result<TaskTargetConnection> {
-        let order = json_order_terms(order_by.as_deref().unwrap_or_default());
         let auth = require_data_capability(ctx, DataCapability::Read).await?;
         let filter = filter.unwrap_or_default();
-        let mut targets = state(ctx)
+        let query = list_query(
+            task_target_filter(&filter),
+            order_by.as_deref(),
+            first,
+            last,
+            offset,
+            before.as_deref(),
+            after.as_deref(),
+            1000,
+        )?;
+        let page = state(ctx)
             .db
-            .list_task_targets(auth.workspace_id, None, None, None, None)
+            .task_targets_page(auth.workspace_id, &query)
             .await
             .map_err(|e| gql_err(AppError::Internal(e)))?;
-        targets.retain(|target| {
-            uuid_filter_matches(&filter.id, target.id)
-                && uuid_filter_matches(&filter.task_id, target.task_id)
-                && option_uuid_filter_matches(&filter.target_company_id, target.target_company_id)
-                && option_uuid_filter_matches(
-                    &filter.target_opportunity_id,
-                    target.target_opportunity_id,
-                )
-                && option_uuid_filter_matches(&filter.target_person_id, target.target_person_id)
-        });
-        if order.iter().any(|term| {
-            term.field.starts_with("task.")
-                || term.field.starts_with("targetCompany.")
-                || term.field.starts_with("targetOpportunity.")
-                || term.field.starts_with("targetPerson.")
-        }) {
-            sort_task_targets_with_relations(state(ctx), auth.workspace_id, &mut targets, &order)
-                .await?;
-        } else {
-            sort_task_targets(&mut targets, &order);
-        }
-        let total = targets.len() as i64;
-        let (targets, page_info) =
-            paginate_targets(targets, first, last, offset, before, after, |t| t.id)?;
-        let edges = targets
-            .into_iter()
-            .map(|node| TaskTargetEdge {
-                cursor: Cursor(crate::rest::encode_cursor(node.id)),
-                node: node.into(),
-            })
-            .collect();
         Ok(TaskTargetConnection {
-            total_count: Some(total),
-            edges,
-            page_info,
+            total_count: Some(page.total),
+            page_info: crate::rest::page_info(&page),
+            edges: page
+                .rows
+                .into_iter()
+                .map(|node| TaskTargetEdge {
+                    cursor: Cursor(crate::rest::encode_cursor(node.id)),
+                    node: node.into(),
+                })
+                .collect(),
         })
     }
 
@@ -4631,33 +3973,12 @@ impl QueryRoot {
         filter: TaskTargetFilterInput,
     ) -> async_graphql::Result<Option<TaskTargetGql>> {
         let auth = require_data_capability(ctx, DataCapability::Read).await?;
-        let targets = state(ctx)
+        let page = state(ctx)
             .db
-            .list_task_targets(
-                auth.workspace_id,
-                filter.task_id.as_ref().and_then(|f| f.eq),
-                filter.target_company_id.as_ref().and_then(|f| f.eq),
-                filter.target_opportunity_id.as_ref().and_then(|f| f.eq),
-                filter.target_person_id.as_ref().and_then(|f| f.eq),
-            )
+            .task_targets_page(auth.workspace_id, &first_match(task_target_filter(&filter)))
             .await
             .map_err(|e| gql_err(AppError::Internal(e)))?;
-        Ok(targets
-            .into_iter()
-            .find(|target| {
-                uuid_filter_matches(&filter.id, target.id)
-                    && uuid_filter_matches(&filter.task_id, target.task_id)
-                    && option_uuid_filter_matches(
-                        &filter.target_company_id,
-                        target.target_company_id,
-                    )
-                    && option_uuid_filter_matches(
-                        &filter.target_opportunity_id,
-                        target.target_opportunity_id,
-                    )
-                    && option_uuid_filter_matches(&filter.target_person_id, target.target_person_id)
-            })
-            .map(Into::into))
+        Ok(page.rows.into_iter().next().map(Into::into))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4672,49 +3993,34 @@ impl QueryRoot {
         filter: Option<NoteTargetFilterInput>,
         order_by: Option<Vec<serde_json::Value>>,
     ) -> async_graphql::Result<NoteTargetConnection> {
-        let order = json_order_terms(order_by.as_deref().unwrap_or_default());
         let auth = require_data_capability(ctx, DataCapability::Read).await?;
         let filter = filter.unwrap_or_default();
-        let mut targets = state(ctx)
+        let query = list_query(
+            note_target_filter(&filter),
+            order_by.as_deref(),
+            first,
+            last,
+            offset,
+            before.as_deref(),
+            after.as_deref(),
+            1000,
+        )?;
+        let page = state(ctx)
             .db
-            .list_note_targets(auth.workspace_id, None, None, None, None)
+            .note_targets_page(auth.workspace_id, &query)
             .await
             .map_err(|e| gql_err(AppError::Internal(e)))?;
-        targets.retain(|target| {
-            uuid_filter_matches(&filter.id, target.id)
-                && uuid_filter_matches(&filter.note_id, target.note_id)
-                && option_uuid_filter_matches(&filter.target_company_id, target.target_company_id)
-                && option_uuid_filter_matches(
-                    &filter.target_opportunity_id,
-                    target.target_opportunity_id,
-                )
-                && option_uuid_filter_matches(&filter.target_person_id, target.target_person_id)
-        });
-        if order.iter().any(|term| {
-            term.field.starts_with("note.")
-                || term.field.starts_with("targetCompany.")
-                || term.field.starts_with("targetOpportunity.")
-                || term.field.starts_with("targetPerson.")
-        }) {
-            sort_note_targets_with_relations(state(ctx), auth.workspace_id, &mut targets, &order)
-                .await?;
-        } else {
-            sort_note_targets(&mut targets, &order);
-        }
-        let total = targets.len() as i64;
-        let (targets, page_info) =
-            paginate_targets(targets, first, last, offset, before, after, |t| t.id)?;
-        let edges = targets
-            .into_iter()
-            .map(|node| NoteTargetEdge {
-                cursor: Cursor(crate::rest::encode_cursor(node.id)),
-                node: node.into(),
-            })
-            .collect();
         Ok(NoteTargetConnection {
-            total_count: Some(total),
-            edges,
-            page_info,
+            total_count: Some(page.total),
+            page_info: crate::rest::page_info(&page),
+            edges: page
+                .rows
+                .into_iter()
+                .map(|node| NoteTargetEdge {
+                    cursor: Cursor(crate::rest::encode_cursor(node.id)),
+                    node: node.into(),
+                })
+                .collect(),
         })
     }
 
@@ -4724,33 +4030,12 @@ impl QueryRoot {
         filter: NoteTargetFilterInput,
     ) -> async_graphql::Result<Option<NoteTargetGql>> {
         let auth = require_data_capability(ctx, DataCapability::Read).await?;
-        let targets = state(ctx)
+        let page = state(ctx)
             .db
-            .list_note_targets(
-                auth.workspace_id,
-                filter.note_id.as_ref().and_then(|f| f.eq),
-                filter.target_company_id.as_ref().and_then(|f| f.eq),
-                filter.target_opportunity_id.as_ref().and_then(|f| f.eq),
-                filter.target_person_id.as_ref().and_then(|f| f.eq),
-            )
+            .note_targets_page(auth.workspace_id, &first_match(note_target_filter(&filter)))
             .await
             .map_err(|e| gql_err(AppError::Internal(e)))?;
-        Ok(targets
-            .into_iter()
-            .find(|target| {
-                uuid_filter_matches(&filter.id, target.id)
-                    && uuid_filter_matches(&filter.note_id, target.note_id)
-                    && option_uuid_filter_matches(
-                        &filter.target_company_id,
-                        target.target_company_id,
-                    )
-                    && option_uuid_filter_matches(
-                        &filter.target_opportunity_id,
-                        target.target_opportunity_id,
-                    )
-                    && option_uuid_filter_matches(&filter.target_person_id, target.target_person_id)
-            })
-            .map(Into::into))
+        Ok(page.rows.into_iter().next().map(Into::into))
     }
 
     async fn task(
@@ -4759,15 +4044,12 @@ impl QueryRoot {
         filter: TaskFilterInput,
     ) -> async_graphql::Result<Option<TaskGql>> {
         let auth = require_data_capability(ctx, DataCapability::Read).await?;
-        let (tasks, _) = state(ctx)
+        let page = state(ctx)
             .db
-            .list_tasks(auth.workspace_id, 10_000, 0)
+            .tasks_page(auth.workspace_id, &first_match(task_filter(&filter)))
             .await
             .map_err(|e| gql_err(AppError::Internal(e)))?;
-        Ok(tasks
-            .into_iter()
-            .find(|task| task_matches(task, &filter))
-            .map(Into::into))
+        Ok(page.rows.into_iter().next().map(Into::into))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4783,69 +4065,33 @@ impl QueryRoot {
         order_by: Option<Vec<serde_json::Value>>,
     ) -> async_graphql::Result<NoteConnection> {
         let auth = require_data_capability(ctx, DataCapability::Read).await?;
-        let order = json_order_terms(order_by.as_deref().unwrap_or_default());
-        let (mut all, _) = state(ctx)
+        let filter = filter.unwrap_or_default();
+        let query = list_query(
+            note_filter(&filter),
+            order_by.as_deref(),
+            first,
+            last,
+            offset,
+            before.as_deref(),
+            after.as_deref(),
+            state(ctx).config.max_page_size,
+        )?;
+        let page = state(ctx)
             .db
-            .list_notes(auth.workspace_id, 10_000, 0)
+            .notes_page(auth.workspace_id, &query)
             .await
             .map_err(|e| gql_err(AppError::Internal(e)))?;
-        let filter = filter.unwrap_or_default();
-        all.retain(|note| note_matches(note, &filter));
-        sort_notes(&mut all, &order);
-
-        let total = all.len() as i64;
-        let limit = first
-            .or(last)
-            .unwrap_or(20)
-            .clamp(1, state(ctx).config.max_page_size) as usize;
-        let offset = offset.unwrap_or(0).max(0) as usize;
-        let starting_after = after
-            .as_deref()
-            .map(crate::rest::decode_cursor)
-            .transpose()
-            .map_err(gql_err)?;
-        let ending_before = before
-            .as_deref()
-            .map(crate::rest::decode_cursor)
-            .transpose()
-            .map_err(gql_err)?;
-        if let Some(after) = starting_after {
-            if let Some(index) = all.iter().position(|note| note.id == after) {
-                all.drain(..=index);
-            }
-        }
-        if let Some(before) = ending_before {
-            if let Some(index) = all.iter().position(|note| note.id == before) {
-                all.truncate(index);
-            }
-        }
-
-        let start = offset.min(all.len());
-        let end = (start + limit).min(all.len());
-        let has_next_page = end < all.len();
-        let has_previous_page = start > 0 || starting_after.is_some();
-        let edges = all[start..end]
-            .iter()
-            .cloned()
-            .map(|note| NoteEdge {
-                cursor: Cursor(crate::rest::encode_cursor(note.id)),
-                node: note.into(),
-            })
-            .collect();
-
         Ok(NoteConnection {
-            total_count: Some(total),
-            edges,
-            page_info: PageInfo {
-                has_next_page,
-                has_previous_page,
-                start_cursor: all
-                    .get(start)
-                    .map(|note| crate::rest::encode_cursor(note.id)),
-                end_cursor: all
-                    .get(end.saturating_sub(1))
-                    .map(|note| crate::rest::encode_cursor(note.id)),
-            },
+            total_count: Some(page.total),
+            page_info: crate::rest::page_info(&page),
+            edges: page
+                .rows
+                .into_iter()
+                .map(|node| NoteEdge {
+                    cursor: Cursor(crate::rest::encode_cursor(node.id)),
+                    node: node.into(),
+                })
+                .collect(),
         })
     }
 
@@ -4855,15 +4101,12 @@ impl QueryRoot {
         filter: NoteFilterInput,
     ) -> async_graphql::Result<Option<NoteGql>> {
         let auth = require_data_capability(ctx, DataCapability::Read).await?;
-        let (notes, _) = state(ctx)
+        let page = state(ctx)
             .db
-            .list_notes(auth.workspace_id, 10_000, 0)
+            .notes_page(auth.workspace_id, &first_match(note_filter(&filter)))
             .await
             .map_err(|e| gql_err(AppError::Internal(e)))?;
-        Ok(notes
-            .into_iter()
-            .find(|note| note_matches(note, &filter))
-            .map(Into::into))
+        Ok(page.rows.into_iter().next().map(Into::into))
     }
 
     async fn person(

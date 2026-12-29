@@ -37,6 +37,7 @@ use uuid::Uuid;
 pub mod actor;
 pub mod crm;
 pub mod dsr;
+pub mod listing;
 pub mod members;
 pub mod retention;
 pub use dsr::{DsrSubject, ErasedSubject};
@@ -75,6 +76,12 @@ const MEMBER_PERMISSION_FLAG_KEYS: &[&str] = &[
     "UPLOAD_FILE",
     "DOWNLOAD_FILE",
     "PROFILE_INFORMATION",
+];
+
+const BUILT_IN_ROLES: &[(&str, &[&str])] = &[
+    ("Owner", PERMISSION_FLAG_KEYS),
+    ("Admin", PERMISSION_FLAG_KEYS),
+    ("Member", MEMBER_PERMISSION_FLAG_KEYS),
 ];
 
 /// Hold a stage set through the API's `stage` to the fields the pipeline asks
@@ -150,8 +157,13 @@ const WORKSPACE_AUTOMATION_SQL: &str = include_str!("../migrations/workspace/001
 const WORKSPACE_QUALIFICATION_SQL: &str =
     include_str!("../migrations/workspace/0012_lead_qualification.sql");
 /// Version recorded for `WORKSPACE_AUTOMATION_SQL` and
-/// `WORKSPACE_QUALIFICATION_SQL`; the newest workspace migration.
+/// `WORKSPACE_QUALIFICATION_SQL`.
 const WORKSPACE_AUTOMATION_VERSION: i32 = 12;
+const WORKSPACE_LIST_INDEXES_SQL: &str =
+    include_str!("../migrations/workspace/0013_list_indexes.sql");
+/// Version recorded for `WORKSPACE_LIST_INDEXES_SQL`; the newest workspace
+/// migration.
+const WORKSPACE_LIST_INDEXES_VERSION: i32 = 13;
 
 #[derive(Debug, Clone)]
 pub struct WebhookDeliveryRecord {
@@ -600,7 +612,7 @@ impl Db {
                                  WHERE m.workspace_id = w.id AND m.version = $1)
               ORDER BY w.created_at",
         )
-        .bind(WORKSPACE_AUTOMATION_VERSION)
+        .bind(WORKSPACE_LIST_INDEXES_VERSION)
         .fetch_all(&self.pool)
         .await?;
         for workspace_id in &pending {
@@ -674,6 +686,18 @@ impl Db {
                 let sql = WORKSPACE_QUALIFICATION_SQL.replace("{{schema}}", schema);
                 (&mut *tx).execute(sql.as_str()).await?;
             }
+        }
+        let claimed = sqlx::query(
+            "INSERT INTO core.workspace_migrations (workspace_id, version) VALUES ($1, $2)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(workspace_id)
+        .bind(WORKSPACE_LIST_INDEXES_VERSION)
+        .execute(&mut *tx)
+        .await?;
+        if claimed.rows_affected() == 1 {
+            let sql = WORKSPACE_LIST_INDEXES_SQL.replace("{{schema}}", schema);
+            (&mut *tx).execute(sql.as_str()).await?;
         }
         tx.commit().await?;
         Ok(())
@@ -1517,7 +1541,7 @@ impl Db {
             let limit_index = 1 + filter.as_ref().map_or(0, |filter| filter.binds.len());
             let offset_index = limit_index + 1;
             let order_sql = if order.is_empty() {
-                "created_at ASC NULLS FIRST, id ASC".to_string()
+                "created_at ASC, id ASC".to_string()
             } else {
                 format!(
                     "{}, id ASC",
@@ -2871,7 +2895,42 @@ impl Db {
         Ok(row.as_ref().map(row_to_job))
     }
 
+    /// Whether `ensure_roles` has nothing to do: the built-in roles have their
+    /// permissions, and every member and API key has a role.
+    async fn roles_complete(&self, workspace_id: Uuid) -> sqlx::Result<bool> {
+        let (mut roles, mut flags) = (Vec::new(), Vec::new());
+        for (label, keys) in BUILT_IN_ROLES {
+            for flag in *keys {
+                roles.push(Uuid::new_v5(&workspace_id, label.as_bytes()));
+                flags.push(*flag);
+            }
+        }
+        let labels: Vec<&str> = BUILT_IN_ROLES.iter().map(|(label, _)| *label).collect();
+        sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM core.roles
+                      WHERE workspace_id = $1 AND label = ANY($2)) = cardinality($2)
+                AND (SELECT count(*) FROM core.role_permission_flags f
+                       JOIN unnest($3::uuid[], $4::text[]) AS e(role_id, flag)
+                         ON e.role_id = f.role_id AND e.flag = f.flag) = cardinality($4)
+                AND NOT EXISTS (SELECT 1 FROM core.workspace_members
+                                 WHERE workspace_id = $1 AND role_id IS NULL)
+                AND NOT EXISTS (SELECT 1 FROM core.api_keys
+                                 WHERE workspace_id = $1 AND role_id IS NULL)",
+        )
+        .bind(workspace_id)
+        .bind(labels)
+        .bind(roles)
+        .bind(flags)
+        .fetch_one(&self.pool)
+        .await
+    }
+
+    /// Add what is missing of the built-in roles. Every permission check comes
+    /// through here, so the usual answer is one read.
     pub async fn ensure_roles(&self, workspace_id: Uuid) -> anyhow::Result<()> {
+        if self.roles_complete(workspace_id).await? {
+            return Ok(());
+        }
         for (role, label) in [
             (Role::Owner, "Owner"),
             (Role::Admin, "Admin"),
@@ -2901,13 +2960,9 @@ impl Db {
             .execute(&self.pool)
             .await?;
         }
-        for (label, flags) in [
-            ("Owner", PERMISSION_FLAG_KEYS),
-            ("Admin", PERMISSION_FLAG_KEYS),
-            ("Member", MEMBER_PERMISSION_FLAG_KEYS),
-        ] {
+        for (label, flags) in BUILT_IN_ROLES {
             let role_id = Uuid::new_v5(&workspace_id, label.as_bytes());
-            for flag in flags {
+            for flag in *flags {
                 sqlx::query(
                     "INSERT INTO core.role_permission_flags (workspace_id, role_id, flag)
                      VALUES ($1, $2, $3)
@@ -3254,8 +3309,104 @@ impl Db {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Whether `ensure_standard_metadata` has nothing to do: each built-in
+    /// object has its table, its fields and the columns of its default view.
+    async fn standard_metadata_complete(&self, workspace_id: Uuid) -> anyhow::Result<bool> {
+        let schema = Self::workspace_schema_name(workspace_id);
+        assert_valid_schema(&schema)?;
+        let lead_fields = crm::lead::metadata_fields();
+        let mut objects: Vec<ObjectSeed<'_>> = vec![
+            ("person", PERSON_METADATA_FIELDS, DEFAULT_VIEW_FIELDS),
+            (
+                "company",
+                COMPANY_METADATA_FIELDS,
+                DEFAULT_COMPANY_VIEW_FIELDS,
+            ),
+            (
+                "opportunity",
+                OPPORTUNITY_METADATA_FIELDS,
+                DEFAULT_OPPORTUNITY_VIEW_FIELDS,
+            ),
+            ("task", TASK_METADATA_FIELDS, DEFAULT_TASK_VIEW_FIELDS),
+            ("note", NOTE_METADATA_FIELDS, DEFAULT_NOTE_VIEW_FIELDS),
+            ("taskTarget", TASK_TARGET_METADATA_FIELDS, &[]),
+            ("noteTarget", NOTE_TARGET_METADATA_FIELDS, &[]),
+            ("workspaceMember", WORKSPACE_MEMBER_METADATA_FIELDS, &[]),
+        ];
+        if self.has_leads(workspace_id).await? {
+            objects.push(("lead", &lead_fields, crm::lead::VIEW_FIELDS));
+        }
+        let (mut field_objects, mut fields, mut morphs) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut view_objects, mut view_fields) = (Vec::new(), Vec::new());
+        let mut named = Vec::new();
+        for (object, seeds, columns) in &objects {
+            for seed in *seeds {
+                field_objects.push(*object);
+                fields.push(seed.name);
+                morphs.push(seed.field_type == FieldMetadataType::MorphRelation);
+                if seed.name == "name" {
+                    named.push(*object);
+                }
+            }
+            for (column, _) in *columns {
+                view_objects.push(*object);
+                view_fields.push(*column);
+            }
+        }
+        let tables: Vec<String> = [
+            "company",
+            "opportunity",
+            "task",
+            "note",
+            "task_target",
+            "note_target",
+        ]
+        .iter()
+        .map(|table| format!("{schema}.{table}"))
+        .collect();
+        Ok(sqlx::query_scalar(
+            "SELECT NOT EXISTS (SELECT 1 FROM unnest($2::text[]) AS t(name)
+                                 WHERE to_regclass(t.name) IS NULL)
+                AND NOT EXISTS (
+                    SELECT 1 FROM unnest($3::text[], $4::text[], $5::bool[]) AS e(object, field, morph)
+                     WHERE NOT EXISTS (
+                        SELECT 1 FROM core.object_metadata o
+                          JOIN core.field_metadata f ON f.object_metadata_id = o.id
+                         WHERE o.workspace_id = $1 AND o.name_singular = e.object
+                           AND f.name = e.field AND (f.morph_id IS NOT NULL OR NOT e.morph)))
+                AND NOT EXISTS (
+                    SELECT 1 FROM unnest($6::text[], $7::text[]) AS e(object, field)
+                     WHERE NOT EXISTS (
+                        SELECT 1 FROM core.object_metadata o
+                          JOIN core.views v ON v.workspace_id = o.workspace_id
+                               AND v.object_metadata_id = o.id AND v.key = 'INDEX'
+                          JOIN core.view_fields vf ON vf.view_id = v.id
+                          JOIN core.field_metadata f ON f.id = vf.field_metadata_id
+                         WHERE o.workspace_id = $1 AND o.name_singular = e.object
+                           AND f.name = e.field))
+                AND NOT EXISTS (
+                    SELECT 1 FROM core.object_metadata
+                     WHERE workspace_id = $1
+                       AND ((name_singular = ANY($8) AND label_identifier_field_metadata_id IS NULL)
+                         OR (name_singular = 'person' AND image_identifier_field_metadata_id IS NULL)))",
+        )
+        .bind(workspace_id)
+        .bind(tables)
+        .bind(field_objects)
+        .bind(fields)
+        .bind(morphs)
+        .bind(view_objects)
+        .bind(view_fields)
+        .bind(named)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     pub async fn ensure_standard_metadata(&self, workspace_id: Uuid) -> anyhow::Result<()> {
         self.ensure_roles(workspace_id).await?;
+        if self.standard_metadata_complete(workspace_id).await? {
+            return Ok(());
+        }
         self.ensure_person_metadata(workspace_id).await?;
         self.ensure_company_metadata(workspace_id).await?;
         self.ensure_opportunity_metadata(workspace_id).await?;
@@ -3288,7 +3439,6 @@ impl Db {
                 view_fields: crm::lead::VIEW_FIELDS,
                 create_view: true,
             },
-            "SELECT 1",
         )
         .await
     }
@@ -3398,12 +3548,29 @@ impl Db {
         Ok(())
     }
 
-    pub async fn ensure_workspace_company_table(&self, workspace_id: Uuid) -> anyhow::Result<()> {
+    /// Create a standard table where it is missing. New workspaces have them
+    /// all, and `migrate_workspaces` adds them to older ones, so this only
+    /// looks: `CREATE INDEX IF NOT EXISTS` would wait for every open write to
+    /// the table, and hold up the writes after it, also when there is nothing
+    /// to create.
+    async fn ensure_table(&self, workspace_id: Uuid, table: &str, ddl: &str) -> anyhow::Result<()> {
         let schema = Self::workspace_schema_name(workspace_id);
         assert_valid_schema(&schema)?;
-        let ddl = WORKSPACE_COMPANY_SQL.replace("{{schema}}", &schema);
-        sqlx::raw_sql(&ddl).execute(&self.pool).await?;
+        let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+            .bind(format!("{schema}.{table}"))
+            .fetch_one(&self.pool)
+            .await?;
+        if !exists {
+            sqlx::raw_sql(&ddl.replace("{{schema}}", &schema))
+                .execute(&self.pool)
+                .await?;
+        }
         Ok(())
+    }
+
+    pub async fn ensure_workspace_company_table(&self, workspace_id: Uuid) -> anyhow::Result<()> {
+        self.ensure_table(workspace_id, "company", WORKSPACE_COMPANY_SQL)
+            .await
     }
 
     pub async fn ensure_opportunity_metadata(&self, workspace_id: Uuid) -> anyhow::Result<()> {
@@ -3516,11 +3683,8 @@ impl Db {
         &self,
         workspace_id: Uuid,
     ) -> anyhow::Result<()> {
-        let schema = Self::workspace_schema_name(workspace_id);
-        assert_valid_schema(&schema)?;
-        let ddl = WORKSPACE_OPPORTUNITY_SQL.replace("{{schema}}", &schema);
-        sqlx::raw_sql(&ddl).execute(&self.pool).await?;
-        Ok(())
+        self.ensure_table(workspace_id, "opportunity", WORKSPACE_OPPORTUNITY_SQL)
+            .await
     }
 
     // ----- opportunities -------------------------------------------------
@@ -3753,14 +3917,7 @@ impl Db {
         &self,
         workspace_id: Uuid,
         definition: StandardObjectSeed<'_>,
-        table_sql: &str,
     ) -> anyhow::Result<()> {
-        let schema = Self::workspace_schema_name(workspace_id);
-        assert_valid_schema(&schema)?;
-        sqlx::raw_sql(&table_sql.replace("{{schema}}", &schema))
-            .execute(&self.pool)
-            .await?;
-
         let is_ui_creatable = definition.name_singular != "workspaceMember";
         let mut tx = self.pool.begin().await?;
         sqlx::query(
@@ -3882,6 +4039,7 @@ impl Db {
     }
 
     pub async fn ensure_task_metadata(&self, workspace_id: Uuid) -> anyhow::Result<()> {
+        self.ensure_workspace_task_table(workspace_id).await?;
         self.seed_standard_object(
             workspace_id,
             StandardObjectSeed {
@@ -3897,12 +4055,12 @@ impl Db {
                 view_fields: DEFAULT_TASK_VIEW_FIELDS,
                 create_view: true,
             },
-            WORKSPACE_TASK_SQL,
         )
         .await
     }
 
     pub async fn ensure_note_metadata(&self, workspace_id: Uuid) -> anyhow::Result<()> {
+        self.ensure_workspace_note_table(workspace_id).await?;
         self.seed_standard_object(
             workspace_id,
             StandardObjectSeed {
@@ -3918,12 +4076,13 @@ impl Db {
                 view_fields: DEFAULT_NOTE_VIEW_FIELDS,
                 create_view: true,
             },
-            WORKSPACE_NOTE_SQL,
         )
         .await
     }
 
     pub async fn ensure_task_target_metadata(&self, workspace_id: Uuid) -> anyhow::Result<()> {
+        self.ensure_workspace_task_target_table(workspace_id)
+            .await?;
         self.seed_standard_object(
             workspace_id,
             StandardObjectSeed {
@@ -3939,12 +4098,13 @@ impl Db {
                 view_fields: &[],
                 create_view: false,
             },
-            WORKSPACE_TASK_TARGET_SQL,
         )
         .await
     }
 
     pub async fn ensure_note_target_metadata(&self, workspace_id: Uuid) -> anyhow::Result<()> {
+        self.ensure_workspace_note_target_table(workspace_id)
+            .await?;
         self.seed_standard_object(
             workspace_id,
             StandardObjectSeed {
@@ -3960,7 +4120,6 @@ impl Db {
                 view_fields: &[],
                 create_view: false,
             },
-            WORKSPACE_NOTE_TARGET_SQL,
         )
         .await
     }
@@ -3981,7 +4140,6 @@ impl Db {
                 view_fields: &[],
                 create_view: false,
             },
-            "SELECT 1;",
         )
         .await
     }
@@ -4175,11 +4333,8 @@ impl Db {
     }
 
     pub async fn ensure_workspace_task_table(&self, workspace_id: Uuid) -> anyhow::Result<()> {
-        let schema = Self::workspace_schema_name(workspace_id);
-        assert_valid_schema(&schema)?;
-        let ddl = WORKSPACE_TASK_SQL.replace("{{schema}}", &schema);
-        sqlx::raw_sql(&ddl).execute(&self.pool).await?;
-        Ok(())
+        self.ensure_table(workspace_id, "task", WORKSPACE_TASK_SQL)
+            .await
     }
 
     // ----- notes ---------------------------------------------------------
@@ -4348,11 +4503,8 @@ impl Db {
     }
 
     pub async fn ensure_workspace_note_table(&self, workspace_id: Uuid) -> anyhow::Result<()> {
-        let schema = Self::workspace_schema_name(workspace_id);
-        assert_valid_schema(&schema)?;
-        let ddl = WORKSPACE_NOTE_SQL.replace("{{schema}}", &schema);
-        sqlx::raw_sql(&ddl).execute(&self.pool).await?;
-        Ok(())
+        self.ensure_table(workspace_id, "note", WORKSPACE_NOTE_SQL)
+            .await
     }
 
     // ----- task targets --------------------------------------------------
@@ -4540,11 +4692,8 @@ impl Db {
         &self,
         workspace_id: Uuid,
     ) -> anyhow::Result<()> {
-        let schema = Self::workspace_schema_name(workspace_id);
-        assert_valid_schema(&schema)?;
-        let ddl = WORKSPACE_TASK_TARGET_SQL.replace("{{schema}}", &schema);
-        sqlx::raw_sql(&ddl).execute(&self.pool).await?;
-        Ok(())
+        self.ensure_table(workspace_id, "task_target", WORKSPACE_TASK_TARGET_SQL)
+            .await
     }
 
     // ----- note targets --------------------------------------------------
@@ -4732,11 +4881,8 @@ impl Db {
         &self,
         workspace_id: Uuid,
     ) -> anyhow::Result<()> {
-        let schema = Self::workspace_schema_name(workspace_id);
-        assert_valid_schema(&schema)?;
-        let ddl = WORKSPACE_NOTE_TARGET_SQL.replace("{{schema}}", &schema);
-        sqlx::raw_sql(&ddl).execute(&self.pool).await?;
-        Ok(())
+        self.ensure_table(workspace_id, "note_target", WORKSPACE_NOTE_TARGET_SQL)
+            .await
     }
 
     // ----- companies -----------------------------------------------------
@@ -7491,6 +7637,9 @@ fn row_to_note_target(row: &sqlx::postgres::PgRow) -> NoteTarget {
         target_person_id: row.get("target_person_id"),
     }
 }
+
+/// A built-in object, its fields and the columns of its default view.
+type ObjectSeed<'a> = (&'a str, &'a [PersonFieldSeed], &'a [(&'a str, f64)]);
 
 struct StandardObjectSeed<'a> {
     name_singular: &'a str,

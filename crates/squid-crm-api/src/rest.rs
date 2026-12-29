@@ -6,7 +6,7 @@
 //!   delete -> { data: { deletePerson: { id } } }
 //!   error  -> { statusCode, error, messages, code? }
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
@@ -17,23 +17,18 @@ use serde::Deserialize;
 use serde_json::json;
 use sha2::Sha256;
 use squid_crm_core::{
-    AppError, AppResult, Company, CreateCompanyInput, CreateNoteInput, CreateNoteTargetInput,
+    AppError, AppResult, CreateCompanyInput, CreateNoteInput, CreateNoteTargetInput,
     CreateOpportunityInput, CreatePersonInput, CreateTaskInput, CreateTaskTargetInput, DateOp,
-    FilterExpr, FindManyResponse, Note, NoteTarget, Opportunity, PageInfo, StringOp, Task,
-    TaskTarget, UpdateCompanyInput, UpdateNoteInput, UpdateNoteTargetInput, UpdateOpportunityInput,
-    UpdatePersonInput, UpdateTaskInput, UpdateTaskTargetInput, UuidOp, WebhookRecord,
+    FilterExpr, FindManyResponse, NoteTarget, PageInfo, StringOp, TaskTarget, UpdateCompanyInput,
+    UpdateNoteInput, UpdateNoteTargetInput, UpdateOpportunityInput, UpdatePersonInput,
+    UpdateTaskInput, UpdateTaskTargetInput, UuidOp, WebhookRecord,
 };
+use squid_crm_db::listing::{ListPage, ListQuery};
 use squid_crm_db::{OrderTerm, PersonColumn};
 use uuid::Uuid;
 
-use crate::filtering::{self, parse_generic_filter};
-use crate::graphql::{
-    sort_companies, sort_note_targets, sort_notes, sort_task_targets, sort_tasks,
-};
-use crate::sorting::{
-    company_value, note_target_value, note_value, opportunity_value, person_value,
-    task_target_value, task_value, SortTerm, SortValue,
-};
+use crate::filtering::{self, parse_generic_filter, FilterNode};
+use crate::sorting::SortTerm;
 use crate::{resolve_auth_with_policy, AppState};
 
 #[derive(Debug, Default, Deserialize)]
@@ -1629,6 +1624,36 @@ pub async fn restore_person(
     Ok(Json(body))
 }
 
+fn list_query(
+    state: &AppState,
+    filter: Option<FilterNode>,
+    order: Vec<SortTerm>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+    starting_after: Option<&str>,
+    ending_before: Option<&str>,
+) -> AppResult<ListQuery> {
+    Ok(ListQuery {
+        filter: filter.map(Into::into),
+        order: order.into_iter().map(Into::into).collect(),
+        limit: limit.unwrap_or(20).clamp(1, state.config.max_page_size),
+        offset: offset.unwrap_or(0).max(0),
+        after: starting_after.map(decode_cursor).transpose()?,
+        before: ending_before.map(decode_cursor).transpose()?,
+        after_replaces_offset: true,
+        end_past_last: false,
+    })
+}
+
+pub(crate) fn page_info<T>(page: &ListPage<T>) -> PageInfo {
+    PageInfo {
+        has_next_page: page.has_next,
+        has_previous_page: page.has_previous,
+        start_cursor: page.start.map(encode_cursor),
+        end_cursor: page.end.map(encode_cursor),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ListCompaniesParams {
     pub limit: Option<i64>,
@@ -1692,77 +1717,29 @@ pub async fn list_companies(
         ],
     )?;
 
-    let limit = params
-        .limit
-        .unwrap_or(20)
-        .clamp(1, state.config.max_page_size);
-    let mut offset = params.offset.unwrap_or(0).max(0);
-    let starting_after = params
-        .starting_after
-        .as_deref()
-        .map(decode_cursor)
-        .transpose()?;
-    let ending_before = params
-        .ending_before
-        .as_deref()
-        .map(decode_cursor)
-        .transpose()?;
-
-    let (mut companies, _) = state
+    let query = list_query(
+        &state,
+        filter,
+        order,
+        params.limit,
+        params.offset,
+        params.starting_after.as_deref(),
+        params.ending_before.as_deref(),
+    )?;
+    let page = state
         .db
-        .list_companies(auth.workspace_id, 10_000, 0)
+        .companies_page(auth.workspace_id, &query)
         .await
         .map_err(AppError::Internal)?;
-    if let Some(filter) = &filter {
-        companies
-            .retain(|company| filtering::matches(filter, &|field| company_value(company, field)));
-    }
-    let total = companies.len() as i64;
-    if order
-        .iter()
-        .any(|term| term.field.starts_with("accountOwner."))
-    {
-        let members = workspace_member_map(&state, auth.workspace_id).await?;
-        crate::sorting::sort_records(&mut companies, &order, |company, field| {
-            crate::sorting::company_related_value(company, field, &members)
-        });
-    } else {
-        sort_companies(&mut companies, &order);
-    }
 
-    if let Some(after) = starting_after {
-        if let Some(index) = companies.iter().position(|company| company.id == after) {
-            companies.drain(..=index);
-            offset = 0;
-        }
-    }
-    if let Some(before) = ending_before {
-        if let Some(index) = companies.iter().position(|company| company.id == before) {
-            companies.truncate(index);
-        }
-    }
-
-    let start = (offset as usize).min(companies.len());
-    let end = (start + limit as usize).min(companies.len());
-    let has_next_page = end < companies.len();
-    let has_previous_page = start > 0 || starting_after.is_some();
-    let page: Vec<Company> = companies[start..end].to_vec();
-
-    let start_cursor = page.first().map(|company| encode_cursor(company.id));
-    let end_cursor = page.last().map(|company| encode_cursor(company.id));
-
+    let page_info = page_info(&page);
     let mut data = BTreeMap::new();
-    data.insert("companies".to_string(), page);
+    data.insert("companies".to_string(), page.rows);
 
     let mut body = serde_json::to_value(FindManyResponse {
         data,
-        total_count: total.max(0) as u64,
-        page_info: PageInfo {
-            has_next_page,
-            has_previous_page,
-            start_cursor,
-            end_cursor,
-        },
+        total_count: page.total.max(0) as u64,
+        page_info,
     })
     .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
     params.shape.project_array(
@@ -2012,110 +1989,29 @@ pub async fn list_opportunities(
         ],
     )?;
 
-    let limit = params
-        .limit
-        .unwrap_or(20)
-        .clamp(1, state.config.max_page_size);
-    let mut offset = params.offset.unwrap_or(0).max(0);
-    let starting_after = params
-        .starting_after
-        .as_deref()
-        .map(decode_cursor)
-        .transpose()?;
-    let ending_before = params
-        .ending_before
-        .as_deref()
-        .map(decode_cursor)
-        .transpose()?;
-
-    let (mut opportunities, _) = state
+    let query = list_query(
+        &state,
+        filter,
+        order,
+        params.limit,
+        params.offset,
+        params.starting_after.as_deref(),
+        params.ending_before.as_deref(),
+    )?;
+    let page = state
         .db
-        .list_opportunities(auth.workspace_id, 10_000, 0)
+        .opportunities_page(auth.workspace_id, &query)
         .await
         .map_err(AppError::Internal)?;
-    let needs_companies = filter
-        .as_ref()
-        .is_some_and(|filter| filtering::references_prefix(filter, "company."))
-        || order.iter().any(|term| {
-            term.field.starts_with("company.") || term.field.starts_with("pointOfContact.")
-        });
-    let companies: HashMap<Uuid, Company> = if needs_companies {
-        let (companies, _) = state
-            .db
-            .list_companies(auth.workspace_id, 10_000, 0)
-            .await
-            .map_err(AppError::Internal)?;
-        companies
-            .into_iter()
-            .map(|company| (company.id, company))
-            .collect()
-    } else {
-        HashMap::new()
-    };
-    let needs_people = filter
-        .as_ref()
-        .is_some_and(|filter| filtering::references_prefix(filter, "pointOfContact."))
-        || order
-            .iter()
-            .any(|term| term.field.starts_with("pointOfContact."));
-    let people: HashMap<Uuid, squid_crm_core::Person> = if needs_people {
-        state
-            .db
-            .list_persons_page(auth.workspace_id, 10_000, 0, None, None, &[], None)
-            .await
-            .map_err(AppError::Internal)?
-            .persons
-            .into_iter()
-            .map(|person| (person.id, person))
-            .collect()
-    } else {
-        HashMap::new()
-    };
-    if let Some(filter) = &filter {
-        opportunities.retain(|opportunity| {
-            filtering::matches(filter, &|field| {
-                opportunity_relation_value(opportunity, field, &companies, &people)
-            })
-        });
-    }
-    let total = opportunities.len() as i64;
-    crate::sorting::sort_records(&mut opportunities, &order, |opportunity, field| {
-        opportunity_relation_value(opportunity, field, &companies, &people)
-    });
 
-    if let Some(after) = starting_after {
-        if let Some(index) = opportunities.iter().position(|row| row.id == after) {
-            opportunities.drain(..=index);
-            offset = 0;
-        }
-    }
-    if let Some(before) = ending_before {
-        if let Some(index) = opportunities.iter().position(|row| row.id == before) {
-            opportunities.truncate(index);
-        }
-    }
-
-    let start = (offset as usize).min(opportunities.len());
-    let end = (start + limit as usize).min(opportunities.len());
-    let has_next_page = end < opportunities.len();
-    let has_previous_page = start > 0 || starting_after.is_some();
-    let page: Vec<Opportunity> = opportunities[start..end].to_vec();
-
-    let start_cursor = page.first().map(|row| encode_cursor(row.id));
-    let end_cursor = page.last().map(|row| encode_cursor(row.id));
-
+    let page_info = page_info(&page);
     let mut data = BTreeMap::new();
-    data.insert("opportunities".to_string(), page);
+    data.insert("opportunities".to_string(), page.rows);
 
     let mut body = serde_json::to_value(FindManyResponse {
         data,
-        total_count: total.max(0) as u64,
-        page_info: PageInfo {
-            has_next_page,
-            has_previous_page,
-            start_cursor,
-            end_cursor,
-        },
+        total_count: page.total.max(0) as u64,
+        page_info,
     })
     .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
     params.shape.project_array(
@@ -2330,69 +2226,28 @@ pub async fn list_tasks(
         ],
     )?;
 
-    let limit = params
-        .limit
-        .unwrap_or(20)
-        .clamp(1, state.config.max_page_size);
-    let mut offset = params.offset.unwrap_or(0).max(0);
-    let starting_after = params
-        .starting_after
-        .as_deref()
-        .map(decode_cursor)
-        .transpose()?;
-    let ending_before = params
-        .ending_before
-        .as_deref()
-        .map(decode_cursor)
-        .transpose()?;
-
-    let (mut tasks, _) = state
+    let query = list_query(
+        &state,
+        filter,
+        order,
+        params.limit,
+        params.offset,
+        params.starting_after.as_deref(),
+        params.ending_before.as_deref(),
+    )?;
+    let page = state
         .db
-        .list_tasks(auth.workspace_id, 10_000, 0)
+        .tasks_page(auth.workspace_id, &query)
         .await
         .map_err(AppError::Internal)?;
-    if let Some(filter) = &filter {
-        tasks.retain(|task| filtering::matches(filter, &|field| task_value(task, field)));
-    }
-    let total = tasks.len() as i64;
-    if order.iter().any(|term| term.field.starts_with("assignee.")) {
-        let members = workspace_member_map(&state, auth.workspace_id).await?;
-        crate::sorting::sort_records(&mut tasks, &order, |task, field| {
-            crate::sorting::task_related_value(task, field, &members)
-        });
-    } else {
-        sort_tasks(&mut tasks, &order);
-    }
-    if let Some(after) = starting_after {
-        if let Some(index) = tasks.iter().position(|row| row.id == after) {
-            tasks.drain(..=index);
-            offset = 0;
-        }
-    }
-    if let Some(before) = ending_before {
-        if let Some(index) = tasks.iter().position(|row| row.id == before) {
-            tasks.truncate(index);
-        }
-    }
-    let start = (offset as usize).min(tasks.len());
-    let end = (start + limit as usize).min(tasks.len());
-    let has_next_page = end < tasks.len();
-    let has_previous_page = start > 0 || starting_after.is_some();
-    let page: Vec<Task> = tasks[start..end].to_vec();
-    let start_cursor = page.first().map(|row| encode_cursor(row.id));
-    let end_cursor = page.last().map(|row| encode_cursor(row.id));
 
+    let page_info = page_info(&page);
     let mut data = BTreeMap::new();
-    data.insert("tasks".to_string(), page);
+    data.insert("tasks".to_string(), page.rows);
     let mut body = serde_json::to_value(FindManyResponse {
         data,
-        total_count: total.max(0) as u64,
-        page_info: PageInfo {
-            has_next_page,
-            has_previous_page,
-            start_cursor,
-            end_cursor,
-        },
+        total_count: page.total.max(0) as u64,
+        page_info,
     })
     .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
     params
@@ -2576,62 +2431,28 @@ pub async fn list_notes(
         ],
     )?;
 
-    let limit = params
-        .limit
-        .unwrap_or(20)
-        .clamp(1, state.config.max_page_size);
-    let mut offset = params.offset.unwrap_or(0).max(0);
-    let starting_after = params
-        .starting_after
-        .as_deref()
-        .map(decode_cursor)
-        .transpose()?;
-    let ending_before = params
-        .ending_before
-        .as_deref()
-        .map(decode_cursor)
-        .transpose()?;
-
-    let (mut notes, _) = state
+    let query = list_query(
+        &state,
+        filter,
+        order,
+        params.limit,
+        params.offset,
+        params.starting_after.as_deref(),
+        params.ending_before.as_deref(),
+    )?;
+    let page = state
         .db
-        .list_notes(auth.workspace_id, 10_000, 0)
+        .notes_page(auth.workspace_id, &query)
         .await
         .map_err(AppError::Internal)?;
-    if let Some(filter) = &filter {
-        notes.retain(|note| filtering::matches(filter, &|field| note_value(note, field)));
-    }
-    let total = notes.len() as i64;
-    sort_notes(&mut notes, &order);
-    if let Some(after) = starting_after {
-        if let Some(index) = notes.iter().position(|row| row.id == after) {
-            notes.drain(..=index);
-            offset = 0;
-        }
-    }
-    if let Some(before) = ending_before {
-        if let Some(index) = notes.iter().position(|row| row.id == before) {
-            notes.truncate(index);
-        }
-    }
-    let start = (offset as usize).min(notes.len());
-    let end = (start + limit as usize).min(notes.len());
-    let has_next_page = end < notes.len();
-    let has_previous_page = start > 0 || starting_after.is_some();
-    let page: Vec<Note> = notes[start..end].to_vec();
-    let start_cursor = page.first().map(|row| encode_cursor(row.id));
-    let end_cursor = page.last().map(|row| encode_cursor(row.id));
 
+    let page_info = page_info(&page);
     let mut data = BTreeMap::new();
-    data.insert("notes".to_string(), page);
+    data.insert("notes".to_string(), page.rows);
     let mut body = serde_json::to_value(FindManyResponse {
         data,
-        total_count: total.max(0) as u64,
-        page_info: PageInfo {
-            has_next_page,
-            has_previous_page,
-            start_cursor,
-            end_cursor,
-        },
+        total_count: page.total.max(0) as u64,
+        page_info,
     })
     .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
     params
@@ -2777,44 +2598,6 @@ pub async fn restore_note(
     Ok(Json(body))
 }
 
-fn list_target_page<T: Clone>(
-    mut rows: Vec<T>,
-    limit: i64,
-    offset: i64,
-    starting_after: Option<Uuid>,
-    ending_before: Option<Uuid>,
-    id_of: impl Fn(&T) -> Uuid,
-) -> (Vec<T>, PageInfo) {
-    let mut offset = offset;
-    if let Some(after) = starting_after {
-        if let Some(index) = rows.iter().position(|row| id_of(row) == after) {
-            rows.drain(..=index);
-            offset = 0;
-        }
-    }
-    if let Some(before) = ending_before {
-        if let Some(index) = rows.iter().position(|row| id_of(row) == before) {
-            rows.truncate(index);
-        }
-    }
-    let start = (offset as usize).min(rows.len());
-    let end = (start + limit as usize).min(rows.len());
-    let start_cursor = rows.get(start).map(|row| encode_cursor(id_of(row)));
-    let end_cursor = rows
-        .get(end.saturating_sub(1))
-        .map(|row| encode_cursor(id_of(row)));
-    let page = rows[start..end].to_vec();
-    (
-        page,
-        PageInfo {
-            has_next_page: end < rows.len(),
-            has_previous_page: start > 0 || starting_after.is_some(),
-            start_cursor,
-            end_cursor,
-        },
-    )
-}
-
 pub async fn list_task_targets(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2870,95 +2653,28 @@ pub async fn list_task_targets(
             "targetPerson.emails.primaryEmail",
         ],
     )?;
-    let limit = params
-        .limit
-        .unwrap_or(20)
-        .clamp(1, state.config.max_page_size);
-    let starting_after = params
-        .starting_after
-        .as_deref()
-        .map(decode_cursor)
-        .transpose()?;
-    let ending_before = params
-        .ending_before
-        .as_deref()
-        .map(decode_cursor)
-        .transpose()?;
-    let mut targets = state
+    let mut query = list_query(
+        &state,
+        filter,
+        order,
+        params.limit,
+        params.offset,
+        params.starting_after.as_deref(),
+        params.ending_before.as_deref(),
+    )?;
+    query.end_past_last = true;
+    let page = state
         .db
-        .list_task_targets(auth.workspace_id, None, None, None, None)
+        .task_targets_page(auth.workspace_id, &query)
         .await
         .map_err(AppError::Internal)?;
-    if let Some(filter) = &filter {
-        targets
-            .retain(|target| filtering::matches(filter, &|field| task_target_value(target, field)));
-    }
-    if order.iter().any(|term| {
-        term.field.starts_with("task.")
-            || term.field.starts_with("targetCompany.")
-            || term.field.starts_with("targetOpportunity.")
-            || term.field.starts_with("targetPerson.")
-    }) {
-        let (tasks, _) = state
-            .db
-            .list_tasks(auth.workspace_id, 10_000, 0)
-            .await
-            .map_err(AppError::Internal)?;
-        let tasks: HashMap<Uuid, Task> = tasks.into_iter().map(|task| (task.id, task)).collect();
-        let (companies, _) = state
-            .db
-            .list_companies(auth.workspace_id, 10_000, 0)
-            .await
-            .map_err(AppError::Internal)?;
-        let companies: HashMap<Uuid, Company> = companies
-            .into_iter()
-            .map(|company| (company.id, company))
-            .collect();
-        let (opportunities, _) = state
-            .db
-            .list_opportunities(auth.workspace_id, 10_000, 0)
-            .await
-            .map_err(AppError::Internal)?;
-        let opportunities: HashMap<Uuid, Opportunity> = opportunities
-            .into_iter()
-            .map(|opportunity| (opportunity.id, opportunity))
-            .collect();
-        let people: HashMap<Uuid, squid_crm_core::Person> = state
-            .db
-            .list_persons_page(auth.workspace_id, 10_000, 0, None, None, &[], None)
-            .await
-            .map_err(AppError::Internal)?
-            .persons
-            .into_iter()
-            .map(|person| (person.id, person))
-            .collect();
-        crate::sorting::sort_records(&mut targets, &order, |target, field| {
-            crate::sorting::task_target_related_value(
-                target,
-                field,
-                &tasks,
-                &companies,
-                &opportunities,
-                &people,
-            )
-        });
-    } else {
-        sort_task_targets(&mut targets, &order);
-    }
-    let total = targets.len() as i64;
-    let (page, page_info) = list_target_page(
-        targets,
-        limit,
-        params.offset.unwrap_or(0).max(0),
-        starting_after,
-        ending_before,
-        |target| target.id,
-    );
+
+    let page_info = page_info(&page);
     let mut data = BTreeMap::new();
-    data.insert("taskTargets".to_string(), page);
+    data.insert("taskTargets".to_string(), page.rows);
     Ok(Json(FindManyResponse {
         data,
-        total_count: total.max(0) as u64,
+        total_count: page.total.max(0) as u64,
         page_info,
     }))
 }
@@ -3118,95 +2834,28 @@ pub async fn list_note_targets(
             "targetPerson.emails.primaryEmail",
         ],
     )?;
-    let limit = params
-        .limit
-        .unwrap_or(20)
-        .clamp(1, state.config.max_page_size);
-    let starting_after = params
-        .starting_after
-        .as_deref()
-        .map(decode_cursor)
-        .transpose()?;
-    let ending_before = params
-        .ending_before
-        .as_deref()
-        .map(decode_cursor)
-        .transpose()?;
-    let mut targets = state
+    let mut query = list_query(
+        &state,
+        filter,
+        order,
+        params.limit,
+        params.offset,
+        params.starting_after.as_deref(),
+        params.ending_before.as_deref(),
+    )?;
+    query.end_past_last = true;
+    let page = state
         .db
-        .list_note_targets(auth.workspace_id, None, None, None, None)
+        .note_targets_page(auth.workspace_id, &query)
         .await
         .map_err(AppError::Internal)?;
-    if let Some(filter) = &filter {
-        targets
-            .retain(|target| filtering::matches(filter, &|field| note_target_value(target, field)));
-    }
-    if order.iter().any(|term| {
-        term.field.starts_with("note.")
-            || term.field.starts_with("targetCompany.")
-            || term.field.starts_with("targetOpportunity.")
-            || term.field.starts_with("targetPerson.")
-    }) {
-        let (notes, _) = state
-            .db
-            .list_notes(auth.workspace_id, 10_000, 0)
-            .await
-            .map_err(AppError::Internal)?;
-        let notes: HashMap<Uuid, Note> = notes.into_iter().map(|note| (note.id, note)).collect();
-        let (companies, _) = state
-            .db
-            .list_companies(auth.workspace_id, 10_000, 0)
-            .await
-            .map_err(AppError::Internal)?;
-        let companies: HashMap<Uuid, Company> = companies
-            .into_iter()
-            .map(|company| (company.id, company))
-            .collect();
-        let (opportunities, _) = state
-            .db
-            .list_opportunities(auth.workspace_id, 10_000, 0)
-            .await
-            .map_err(AppError::Internal)?;
-        let opportunities: HashMap<Uuid, Opportunity> = opportunities
-            .into_iter()
-            .map(|opportunity| (opportunity.id, opportunity))
-            .collect();
-        let people: HashMap<Uuid, squid_crm_core::Person> = state
-            .db
-            .list_persons_page(auth.workspace_id, 10_000, 0, None, None, &[], None)
-            .await
-            .map_err(AppError::Internal)?
-            .persons
-            .into_iter()
-            .map(|person| (person.id, person))
-            .collect();
-        crate::sorting::sort_records(&mut targets, &order, |target, field| {
-            crate::sorting::note_target_related_value(
-                target,
-                field,
-                &notes,
-                &companies,
-                &opportunities,
-                &people,
-            )
-        });
-    } else {
-        sort_note_targets(&mut targets, &order);
-    }
-    let total = targets.len() as i64;
-    let (page, page_info) = list_target_page(
-        targets,
-        limit,
-        params.offset.unwrap_or(0).max(0),
-        starting_after,
-        ending_before,
-        |target| target.id,
-    );
+
+    let page_info = page_info(&page);
     let mut data = BTreeMap::new();
-    data.insert("noteTargets".to_string(), page);
+    data.insert("noteTargets".to_string(), page.rows);
     Ok(Json(FindManyResponse {
         data,
-        total_count: total.max(0) as u64,
+        total_count: page.total.max(0) as u64,
         page_info,
     }))
 }
@@ -3454,22 +3103,6 @@ fn parse_generic_order_by(raw: Option<&str>, allowed: &[&str]) -> AppResult<Vec<
         terms.push(term);
     }
     Ok(terms)
-}
-
-/// Parse the REST filter mini-language, e.g.
-/// `createdAt[gte]:"2024-01-01",name.firstName[startsWith]:A`.
-async fn workspace_member_map(
-    state: &AppState,
-    workspace_id: Uuid,
-) -> AppResult<HashMap<Uuid, (squid_crm_core::WorkspaceMember, squid_crm_core::User)>> {
-    Ok(state
-        .db
-        .list_workspace_members_with_users(workspace_id)
-        .await
-        .map_err(|e| AppError::Internal(e.into()))?
-        .into_iter()
-        .map(|(member, user)| (member.user_id, (member, user)))
-        .collect())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -4504,23 +4137,8 @@ pub async fn custom_rest_fallback(
     }
 }
 
-fn opportunity_relation_value(
-    opportunity: &Opportunity,
-    field: &str,
-    companies: &HashMap<Uuid, Company>,
-    people: &HashMap<Uuid, squid_crm_core::Person>,
-) -> Option<SortValue> {
-    if let Some(rest) = field.strip_prefix("company.") {
-        let company = companies.get(&opportunity.company_id?)?;
-        return company_value(company, rest);
-    }
-    if let Some(rest) = field.strip_prefix("pointOfContact.") {
-        let person = people.get(&opportunity.point_of_contact_id?)?;
-        return person_value(person, rest);
-    }
-    opportunity_value(opportunity, field)
-}
-
+/// Parse the REST filter mini-language, e.g.
+/// `createdAt[gte]:"2024-01-01",name.firstName[startsWith]:A`.
 fn parse_filter(raw: &str) -> AppResult<FilterExpr> {
     let mut parser = FilterParser::new(raw);
     let expr = parser.parse_list(')')?;

@@ -3052,7 +3052,8 @@ async fn release_0_4_workspaces_gain_scores_forms_and_deadlines() {
          DROP INDEX {{s}}.\"crm$person_phone_idx\"; DROP INDEX {{s}}.\"crm$lead_phone_idx\"; DROP INDEX {{s}}.\"crm$lead_owner_idx\";
          ALTER TABLE {{s}}.lead DROP COLUMN score, DROP COLUMN score_reasons, DROP COLUMN assigned_at, DROP COLUMN respond_by,
              DROP COLUMN first_response_at, DROP COLUMN response_missed_at, DROP COLUMN response_misses;
-         DELETE FROM core.workspace_migrations WHERE version = 12 AND workspace_id = '{}'",
+         DROP INDEX {{s}}.\"crm$company_list_idx\";
+         DELETE FROM core.workspace_migrations WHERE version >= 12 AND workspace_id = '{}'",
         crm.workspace
     ))
     .await;
@@ -3070,6 +3071,269 @@ async fn release_0_4_workspaces_gain_scores_forms_and_deadlines() {
         .ok();
     assert_eq!(leads["records"][0]["score"], 5, "{leads}");
     crm.post("/rest/crm/forms", contact_form()).await.ok();
+    let index: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+        .bind(format!(
+            "{}.\"crm$company_list_idx\"",
+            Db::workspace_schema_name(crm.workspace)
+        ))
+        .fetch_one(&crm.db.pool)
+        .await
+        .unwrap();
+    assert!(index);
+}
+
+// ----- lists ----------------------------------------------------------------------
+
+fn names(list: &Value, object: &str) -> Vec<String> {
+    list["data"][object]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| record["name"].as_str().unwrap_or("-").to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn lists_reach_every_record_past_ten_thousand() {
+    let crm = Crm::new().await;
+    crm.sql(
+        "INSERT INTO {s}.company (name, created_by, updated_by)
+         SELECT 'C' || lpad(n::text, 6, '0'), '{}', '{}' FROM generate_series(1, 10050) n",
+    )
+    .await;
+    let last = crm.get("/rest/companies?limit=20&offset=10040").await.ok();
+    assert_eq!(last["totalCount"], 10_050);
+    assert_eq!(names(&last, "companies").len(), 10);
+    assert_eq!(names(&last, "companies")[9], "C010050");
+    assert_eq!(last["pageInfo"]["hasNextPage"], false);
+    let found = crm
+        .get("/rest/companies?filter=name[eq]:C010050")
+        .await
+        .ok();
+    assert_eq!(found["totalCount"], 1);
+    let found = crm
+        .post(
+            "/graphql",
+            json!({"query": "{ company(filter: {name: {eq: \"C010050\"}}) { name } }"}),
+        )
+        .await
+        .ok();
+    assert_eq!(found["data"]["company"]["name"], "C010050");
+}
+
+#[tokio::test]
+async fn lists_filter_order_and_page_in_the_database() {
+    let crm = Crm::new().await;
+    crm.sql(
+        "INSERT INTO {s}.company (name, annual_revenue, created_by, updated_by) VALUES
+            ('b', '{\"amountMicros\": 2}', '{}', '{}'), ('B', '{\"amountMicros\": \"x\"}', '{}', '{}'),
+            ('a_c', '{\"amountMicros\": 10}', '{}', '{}'), ('abc', '{}', '{}', '{}'),
+            (NULL, '{\"amountMicros\": null}', '{}', '{}')",
+    )
+    .await;
+    let list = |query: &'static str| {
+        let crm = &crm;
+        async move { crm.get(&format!("/rest/companies?{query}")).await.ok() }
+    };
+    // By code point, whatever the database's collation.
+    let all = list("order_by=name[AscNullsLast]").await;
+    assert_eq!(names(&all, "companies"), ["B", "a_c", "abc", "b", "-"]);
+    let all = list("order_by=annualRevenue[DescNullsLast],name[AscNullsFirst]").await;
+    assert_eq!(names(&all, "companies"), ["a_c", "b", "-", "B", "abc"]);
+    // An empty field is not equal to anything, so `neq` and `not` include it.
+    for filter in ["name[neq]:b", "not(name[eq]:b)"] {
+        let found = crm
+            .get(&format!("/rest/companies?filter={filter}"))
+            .await
+            .ok();
+        assert_eq!(found["totalCount"], 4, "{filter}");
+    }
+    for (filter, count) in [
+        ("name[is]:NULL", 1),
+        ("name[like]:a_c", 2),
+        ("name[contains]:_", 1),
+        ("name[ilike]:B", 2),
+        ("annualRevenue[gt]:2", 1),
+        ("annualRevenue[gt]:two", 0),
+        ("id[eq]:not-an-id", 0),
+        ("name[unknown]:b", 0),
+        (
+            "or(name[eq]:b,and(name[startsWith]:a,name[endsWith]:bc))",
+            2,
+        ),
+    ] {
+        let found = crm
+            .get(&format!("/rest/companies?filter={filter}"))
+            .await
+            .ok();
+        assert_eq!(found["totalCount"], count, "{filter}");
+    }
+
+    // The total stays that of the whole list on a page behind a cursor.
+    let first = list("order_by=name[AscNullsLast]&limit=2").await;
+    let after = first["pageInfo"]["endCursor"].as_str().unwrap();
+    let next = crm
+        .get(&format!(
+            "/rest/companies?order_by=name[AscNullsLast]&limit=2&offset=3&starting_after={}",
+            after.replace('+', "%2B").replace('=', "%3D")
+        ))
+        .await
+        .ok();
+    assert_eq!(names(&next, "companies"), ["abc", "b"]);
+    assert_eq!(next["totalCount"], 5);
+    assert_eq!(next["pageInfo"]["hasNextPage"], true);
+    assert_eq!(next["pageInfo"]["hasPreviousPage"], true);
+}
+
+#[tokio::test]
+async fn lists_follow_relations() {
+    let crm = Crm::new().await;
+    let zed = crm.create("company", json!({"name": "Zed"})).await;
+    let acme = crm.create("company", json!({"name": "Acme"})).await;
+    for (name, company) in [("one", Some(&zed)), ("two", Some(&acme)), ("three", None)] {
+        crm.create("opportunity", json!({"name": name, "companyId": company}))
+            .await;
+    }
+    let list = crm
+        .get("/rest/opportunities?order_by=company.name[AscNullsLast]")
+        .await
+        .ok();
+    assert_eq!(names(&list, "opportunities"), ["two", "one", "three"]);
+    // Only records that have a company can fail to match one.
+    let query = "query($f: OpportunityFilterInput) {
+        opportunities(filter: $f) { totalCount edges { node { name } } } }";
+    let filter = json!({"company": {"not": {"name": {"eq": "Acme"}}}});
+    let found = crm
+        .post(
+            "/graphql",
+            json!({"query": query, "variables": {"f": filter}}),
+        )
+        .await
+        .ok();
+    assert_eq!(found["data"]["opportunities"]["totalCount"], 1, "{found}");
+    assert_eq!(
+        found["data"]["opportunities"]["edges"][0]["node"]["name"],
+        "one"
+    );
+}
+
+#[tokio::test]
+async fn reading_a_ready_workspace_writes_nothing_and_waits_for_no_writer() {
+    let crm = Crm::new().await;
+    let url = std::env::var("TEST_DATABASE_URL").unwrap();
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let read_only = Db::connect(
+        &format!("{url}{separator}options[default_transaction_read_only]=on"),
+        1,
+    )
+    .await
+    .unwrap();
+
+    let writer = sqlx::PgPool::connect(&url).await.unwrap();
+    let mut open = writer.begin().await.unwrap();
+    let schema = Db::workspace_schema_name(crm.workspace);
+    for table in ["company", "opportunity", "task", "note"] {
+        let name = if ["task", "note"].contains(&table) {
+            "title"
+        } else {
+            "name"
+        };
+        sqlx::query(&format!(
+            "INSERT INTO {schema}.{table} ({name}, created_by, updated_by) VALUES ('new', '{{}}', '{{}}')"
+        ))
+        .execute(&mut *open)
+        .await
+        .unwrap();
+    }
+    let query = squid_crm_db::listing::ListQuery {
+        limit: 20,
+        ..Default::default()
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        read_only
+            .ensure_standard_metadata(crm.workspace)
+            .await
+            .unwrap();
+        assert_eq!(read_only.list_roles(crm.workspace).await.unwrap().len(), 3);
+        let companies = read_only.companies_page(crm.workspace, &query).await;
+        assert_eq!(companies.unwrap().total, 0);
+        read_only
+            .opportunities_page(crm.workspace, &query)
+            .await
+            .unwrap();
+        read_only.tasks_page(crm.workspace, &query).await.unwrap();
+        read_only.notes_page(crm.workspace, &query).await.unwrap();
+        read_only
+            .task_targets_page(crm.workspace, &query)
+            .await
+            .unwrap();
+        read_only
+            .note_targets_page(crm.workspace, &query)
+            .await
+            .unwrap();
+    })
+    .await
+    .expect("a list waited for an open write");
+    open.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn seeding_still_fills_in_what_is_missing() {
+    let crm = Crm::new().await;
+    let role_of = |id: Uuid| {
+        let db = crm.db.clone();
+        async move {
+            let role: Option<Uuid> =
+                sqlx::query_scalar("SELECT role_id FROM core.api_keys WHERE id = $1")
+                    .bind(id)
+                    .fetch_one(&db.pool)
+                    .await
+                    .unwrap();
+            role
+        }
+    };
+    let expires = chrono::Utc::now() + chrono::Duration::days(1);
+    let key = crm
+        .db
+        .create_api_key(crm.workspace, None, "new", Role::Member, expires)
+        .await
+        .unwrap();
+    assert_eq!(role_of(key.id).await, None);
+    let roles = crm.db.list_roles(crm.workspace).await.unwrap();
+    let member = roles.iter().find(|role| role.label == "Member").unwrap();
+    assert_eq!(role_of(key.id).await, Some(member.id));
+
+    let count = "SELECT count(*) FROM core.view_fields WHERE workspace_id = $1";
+    let fields = || async {
+        let count: i64 = sqlx::query_scalar(count)
+            .bind(crm.workspace)
+            .fetch_one(&crm.db.pool)
+            .await
+            .unwrap();
+        count
+    };
+    let seeded = fields().await;
+    for statement in [
+        "DELETE FROM core.view_fields WHERE id = (SELECT id FROM core.view_fields WHERE workspace_id = $1 LIMIT 1)",
+        "DELETE FROM core.object_metadata WHERE workspace_id = $1 AND name_singular = 'task'",
+        "DELETE FROM core.role_permission_flags WHERE id = (SELECT id FROM core.role_permission_flags WHERE workspace_id = $1 LIMIT 1)",
+    ] {
+        sqlx::query(statement)
+            .bind(crm.workspace)
+            .execute(&crm.db.pool)
+            .await
+            .unwrap();
+    }
+    let flags = |roles: &[squid_crm_core::RoleRecord]| -> usize {
+        roles.iter().map(|role| role.permission_flags.len()).sum()
+    };
+    crm.db
+        .ensure_standard_metadata(crm.workspace)
+        .await
+        .unwrap();
+    assert_eq!(fields().await, seeded);
+    let after = crm.db.list_roles(crm.workspace).await.unwrap();
+    assert_eq!(flags(&after), flags(&roles));
 }
 
 // ----- the assistant --------------------------------------------------------------

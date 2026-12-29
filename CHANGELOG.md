@@ -5,6 +5,26 @@ on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+The first start adds an index to each workspace's companies
+(`0013_list_indexes.sql`). Changes to companies wait while it is built.
+
+### Changed
+
+- Lists of companies, opportunities, tasks, notes and their targets are
+  filtered, sorted and paged by PostgreSQL, in REST and GraphQL. The server read
+  up to 10,000 records for each page before.
+- Built-in roles, objects and tables are checked with one read each, and written
+  only when something is missing. They were written again on every request.
+
+### Fixed
+
+- Records after the first 10,000 were missing from these lists, their totals and
+  GraphQL lookups of one record. Sorting by a contact looked at the first 1,000
+  people only.
+- Reading a list waited for every open change to the same table.
+- A GraphQL opportunity filter on the contact's company was ignored inside
+  `and`, `or` or `not`.
+
 ## [0.5.0] - 2026-12-29
 
 **Before you upgrade**
