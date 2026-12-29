@@ -13,6 +13,7 @@ pub mod group_by;
 pub mod intake;
 pub mod members;
 pub mod openapi;
+pub(crate) mod outbound;
 pub mod rate_limit;
 pub mod rest;
 pub mod s3;
