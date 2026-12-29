@@ -33,7 +33,7 @@ It measures no speed, and says nothing on how well the other product works.
 
 | Capability | Commercial CRM | Squid-CRM before | Squid-CRM now |
 | --- | --- | --- | --- |
-| Calls and messages on the timeline | Yes | Messages; calls by hand | **Yes**: messages from PyOutreach, calls from Voxora-Studio (after 0.7.0), others by webhook |
+| Calls and messages on the timeline | Yes | Messages; calls by hand | **Yes**: messages from PyOutreach, calls from Voxora-Studio (from 0.8.0), others by webhook |
 | Summary of a record and next step | Yes | No | **Yes**, off unless configured; your provider or your own model |
 | Lists from plain words | Yes | No | **Yes**, as a filter you can check and change |
 | Agents that write to customers or change records alone | Yes | No | **No**: suggestions only |

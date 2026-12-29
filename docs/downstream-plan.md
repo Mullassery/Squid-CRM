@@ -51,7 +51,7 @@ PyOutreach already refuses this: its Squid-CRM webhook works only without the Hu
 ## Order
 
 1. Squid-CRM: done, except the view in [No Hub](#5-the-route-without-the-hub).
-2. Voxora-Studio reports calls to Squid-CRM's new route: done, not released yet.
+2. Voxora-Studio reports calls to Squid-CRM's new route: done, in Voxora-Studio 0.8.0.
 3. PyCustomerHub knows leads and form answers.
 4. PyReverseETL carries lead audiences to both.
 5. PyOutreach and Voxora-Studio act on leads.
@@ -143,8 +143,8 @@ at a time, on request, it writes the result back as a note.
 
 **Points 1 to 3 are done** on Voxora-Studio's `main` (pull request 5,
 2026-12-29), with the consent and calling-hours checks for single calls that
-section 6 asks for. They are not in a published release yet. The text below
-describes version 0.7.0.
+section 6 asks for, and part of orchestrator 0.8.0. The text below describes
+version 0.7.0.
 
 1. **Report calls, not notes.** In `create_call_activity`, post the same values
    to `POST /rest/crm/ingest/voxora/calls` with `personId` or `leadId`
