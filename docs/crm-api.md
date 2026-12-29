@@ -228,11 +228,31 @@ Figures are counted from the records on each request.
 
 ## Webhooks
 
-`lead.created`, `lead.updated`, `lead.deleted`, `activity.created`,
-`activity.updated`, `activity.deleted`, `form.submitted` and
-`automation.triggered` go only to webhooks that name them, or that a rule names.
-A webhook on `*` keeps receiving exactly the events it did before, because
-consumers such as PyCustomerHub reject types they do not know.
+| Name in the webhook | You get |
+| --- | --- |
+| `<object>.created`, `.updated`, `.restored` | The record. Objects: `person`, `company`, `opportunity`, `task`, `note`, `lead` |
+| `<object>.soft_deleted`, `.deleted` | Its id: archived, or gone for good |
+| `lead.converted` | The lead, with the ids of the person, company and deal it became |
+| `form.submitted` | What a web form asked and what was answered |
+| `activity.created` | A call, meeting or message that was logged through the API or by a phone or message provider |
+| `activity.reported` | `activity.created` for what PyOutreach and Voxora-Studio report |
+| `automation.triggered` | What a rule sends |
+| `*` | All of the above, except `lead.*`, `activity.*`, `form.submitted` and `automation.triggered`: name those |
+
+- **Avoid loops.** PyOutreach's messages and Voxora-Studio's calls are kept apart
+  under `activity.reported`, because a journey that starts on `activity.created`
+  would hear about its own mail and start again. Use the name for a receiver
+  that only records them, such as PyCustomerHub. It receives events of the
+  type `activity.created`, whose `source` is `PYOUTREACH` or `VOXORA`.
+- **Once.** An activity is announced when it is first stored for somebody, not
+  for later reports about it, such as an opened email. `status` is what was known
+  then, for example `no_answer`.
+- **No text.** What providers, PyOutreach and Voxora-Studio report comes with
+  `body` empty. An activity logged through the API carries its `body`.
+- **Scores.** `lead.updated` also follows when only the score changed, a few seconds
+  later and at most 100 leads every two seconds. `score` is null after an
+  objection. A lead is sent once with its latest score, however often it changed
+  in between.
 
 ## Members and invitations
 

@@ -6572,6 +6572,15 @@ impl MutationRoot {
                     .map_err(|e| gql_err(AppError::Internal(e)))?,
             );
         }
+        for person in &people {
+            crate::rest::emit_webhooks(
+                state,
+                auth.workspace_id,
+                "person.created",
+                serde_json::to_value(person).unwrap_or_default(),
+            )
+            .await;
+        }
         Ok(people)
     }
 
@@ -6604,6 +6613,15 @@ impl MutationRoot {
             {
                 people.push(person);
             }
+        }
+        for person in &people {
+            crate::rest::emit_webhooks(
+                state,
+                auth.workspace_id,
+                "person.updated",
+                serde_json::to_value(person).unwrap_or_default(),
+            )
+            .await;
         }
         Ok(people)
     }
@@ -6641,6 +6659,15 @@ impl MutationRoot {
                 people.push(person);
             }
         }
+        for person in &people {
+            crate::rest::emit_webhooks(
+                state,
+                auth.workspace_id,
+                "person.soft_deleted",
+                serde_json::json!({ "id": person.id }),
+            )
+            .await;
+        }
         Ok(people)
     }
 
@@ -6677,6 +6704,15 @@ impl MutationRoot {
                 people.push(person);
             }
         }
+        for person in &people {
+            crate::rest::emit_webhooks(
+                state,
+                auth.workspace_id,
+                "person.deleted",
+                serde_json::json!({ "id": person.id }),
+            )
+            .await;
+        }
         Ok(people)
     }
 
@@ -6707,6 +6743,15 @@ impl MutationRoot {
             {
                 people.push(person);
             }
+        }
+        for person in &people {
+            crate::rest::emit_webhooks(
+                state,
+                auth.workspace_id,
+                "person.restored",
+                serde_json::to_value(person).unwrap_or_default(),
+            )
+            .await;
         }
         Ok(people)
     }

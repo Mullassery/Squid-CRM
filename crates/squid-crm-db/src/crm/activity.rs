@@ -297,6 +297,46 @@ impl Db {
         Ok((id, created))
     }
 
+    /// An activity as `activity.created` carries it. `text`: with its body.
+    pub async fn activity_event(
+        &self,
+        workspace_id: Uuid,
+        id: Uuid,
+        text: bool,
+    ) -> anyhow::Result<Option<Value>> {
+        let schema = Self::schema(workspace_id)?;
+        type Row = (
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+            DateTime<Utc>,
+            Option<DateTime<Utc>>,
+            Option<String>,
+            Value,
+        );
+        let row: Option<Row> = sqlx::query_as(&format!(
+            "SELECT a.kind, a.title, CASE WHEN $2 THEN a.body END, a.source, a.occurred_at, a.ends_at,
+                    a.properties->>'status',
+                    (SELECT COALESCE(jsonb_agg(jsonb_build_object('object', t.object_name, 'id', t.record_id)
+                                               ORDER BY t.object_name, t.record_id), '[]'::jsonb)
+                       FROM {schema}.\"crm$activity_target\" t WHERE t.activity_id = a.id AND t.is_subject)
+               FROM {schema}.\"crm$activity\" a WHERE a.id = $1 AND a.deleted_at IS NULL"
+        ))
+        .bind(id)
+        .bind(text)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(
+            |(kind, title, body, source, occurred_at, ends_at, status, targets)| {
+                json!({
+                    "id": id, "kind": kind, "title": title, "body": body, "source": source,
+                    "occurredAt": occurred_at, "endsAt": ends_at, "status": status, "targets": targets,
+                })
+            },
+        ))
+    }
+
     /// Edit a logged activity. Entries written by the system, and entries of
     /// another system, are a record of what happened and cannot be edited.
     pub async fn update_activity(

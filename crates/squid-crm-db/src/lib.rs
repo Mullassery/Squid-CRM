@@ -141,6 +141,7 @@ const CORE_AUDIENCES_SQL: &str = include_str!("../migrations/core/0015_audiences
 const CORE_DSR_SQL: &str = include_str!("../migrations/core/0016_dsr.sql");
 const CORE_RETENTION_SQL: &str = include_str!("../migrations/core/0017_retention.sql");
 const CORE_AUTOMATION_SQL: &str = include_str!("../migrations/core/0020_automation.sql");
+const CORE_SCORE_CHANGES_SQL: &str = include_str!("../migrations/core/0021_lead_score_changes.sql");
 const CORE_CRM_SQL: &str = include_str!("../migrations/core/0018_crm_workspace.sql");
 const WORKSPACE_CRM_SQL: &str = include_str!("../migrations/workspace/0009_crm_workspace.sql");
 /// Version recorded in `core.workspace_migrations` for `WORKSPACE_CRM_SQL`.
@@ -570,6 +571,7 @@ impl Db {
             CORE_RETENTION_SQL,
             // Before the CRM functions, which call into it.
             CORE_AUTOMATION_SQL,
+            CORE_SCORE_CHANGES_SQL,
             CORE_CRM_SQL,
             CORE_INVITATIONS_SQL,
         ] {

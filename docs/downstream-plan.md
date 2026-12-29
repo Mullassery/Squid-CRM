@@ -56,7 +56,8 @@ PyOutreach already refuses this: its Squid-CRM webhook works only without the Hu
 4. PyReverseETL carries lead audiences to both.
 5. PyOutreach and Voxora-Studio act on leads.
 6. The two are joined: a call as a step in a journey.
-7. Per workspace, subscribe the Hub to `lead.*` and `form.submitted`. Undo by
+7. Per workspace, subscribe the Hub to `lead.*`, `form.submitted`,
+   `activity.created` and `activity.reported`, each by its full name. Undo by
    removing the subscription.
 
 ## 1. PyCustomerHub

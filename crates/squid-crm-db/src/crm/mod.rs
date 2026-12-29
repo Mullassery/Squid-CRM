@@ -202,7 +202,7 @@ impl Db {
         Ok(())
     }
 
-    /// CRM properties added to `created` and `updated` webhook payloads. The
+    /// CRM properties added to `created`, `updated` and `restored` webhook payloads. The
     /// typed records those are built from do not have them.
     pub async fn webhook_fields(
         &self,

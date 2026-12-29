@@ -358,7 +358,7 @@ export default function WebhooksPage() {
             label="Operations"
             required
             wide
-            help="Comma-separated event names, for example person.created, company.updated."
+            help="Comma-separated event names, for example person.created, company.updated. * leaves out lead, activity and form events: name those."
           >
             <input
               className="input"
