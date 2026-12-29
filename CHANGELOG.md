@@ -5,6 +5,19 @@ on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-29
+
+**Before you upgrade**
+
+- **Webhooks to private or local addresses are refused now**, also when a public
+  name points to one. If Voxora-Studio, PyOutreach or another receiver runs on
+  your own network, name its host in `HTTP_JOB_ALLOWED_HOSTS`, or its deliveries
+  fail.
+- API keys, webhooks and indexes need an administrator now. Review the API keys
+  you have (see Security).
+- Web forms are public and have no CAPTCHA: limit requests by address at your
+  proxy.
+
 ### Added
 
 - Leads: an object of their own, with matching against existing records and
@@ -63,6 +76,15 @@ on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   owners only, and a workspace always keeps one.
 - Deleting a role in use turned its holders into Members, which could allow them
   more. It is refused now.
+- HTTP jobs and webhooks could reach the server's own network through a name
+  that resolves to a private address, and jobs through a redirect too. Resolved
+  addresses are checked now, and redirects are not followed.
+- Uploaded files opened in the browser, so an SVG could run script as Squid-CRM.
+  Only PNG, JPEG, GIF, WebP and AVIF images open now; the rest is downloaded.
+- Failed sign-ins were counted by email alone, so anyone could lock a person out,
+  and the answer showed which emails have an account. They are counted by address
+  and email, for GraphQL sign-in too. Behind a proxy all callers share its
+  address, so there the limit still works by email.
 
 ### Changed
 
@@ -75,6 +97,10 @@ on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A webhook whose last attempt could not connect stayed pending for ever. It is
+  recorded as failed, and can be replayed.
+- A job whose worker died stayed running for ever. It is taken up again after ten
+  minutes, or fails if it has no attempts left.
 - Signing up while a server starts no longer fails with a 500: creating a
   workspace could deadlock with the core migrations (seen on PostgreSQL 16.16).
 - Web client: someone whose session was revoked or had expired got an empty page
