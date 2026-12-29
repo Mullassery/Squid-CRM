@@ -24,6 +24,8 @@ The first start adds an index to each workspace's companies
 - Reading a list waited for every open change to the same table.
 - A GraphQL opportunity filter on the contact's company was ignored inside
   `and`, `or` or `not`.
+- A sign-up while another server was starting could make that start, or the
+  sign-up, fail with a duplicate key error.
 
 ## [0.5.0] - 2026-12-29
 

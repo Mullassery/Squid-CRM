@@ -1324,8 +1324,7 @@ impl Db {
         let schema = Self::workspace_schema_name(workspace_id);
         assert_valid_schema(&schema)?;
 
-        sqlx::raw_sql(&format!("CREATE SCHEMA IF NOT EXISTS {schema}"))
-            .execute(&self.pool)
+        self.create_in_workspace(&schema, "CREATE SCHEMA IF NOT EXISTS {{schema}}")
             .await?;
 
         for ddl in [
@@ -1338,12 +1337,27 @@ impl Db {
             WORKSPACE_TASK_TARGET_SQL,
             WORKSPACE_NOTE_TARGET_SQL,
         ] {
-            let ddl = ddl.replace("{{schema}}", &schema);
-            sqlx::raw_sql(&ddl).execute(&self.pool).await?;
+            self.create_in_workspace(&schema, ddl).await?;
         }
         self.apply_workspace_crm(workspace_id, &schema).await?;
 
         Ok(schema)
+    }
+
+    /// Run `IF NOT EXISTS` DDL one at a time per workspace. PostgreSQL can
+    /// still report a duplicate when two sessions create the same table, as a
+    /// sign-up and a starting server do. `apply_workspace_crm` takes this lock
+    /// too, so never call this inside it.
+    async fn create_in_workspace(&self, schema: &str, ddl: &str) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+            .bind(schema)
+            .execute(&mut *tx)
+            .await?;
+        let sql = ddl.replace("{{schema}}", schema);
+        (&mut *tx).execute(sql.as_str()).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     pub async fn drop_workspace_schema(&self, workspace_id: Uuid) -> anyhow::Result<()> {
@@ -3561,9 +3575,7 @@ impl Db {
             .fetch_one(&self.pool)
             .await?;
         if !exists {
-            sqlx::raw_sql(&ddl.replace("{{schema}}", &schema))
-                .execute(&self.pool)
-                .await?;
+            self.create_in_workspace(&schema, ddl).await?;
         }
         Ok(())
     }

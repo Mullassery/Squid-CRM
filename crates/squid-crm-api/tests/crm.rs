@@ -3082,6 +3082,20 @@ async fn release_0_4_workspaces_gain_scores_forms_and_deadlines() {
     assert!(index);
 }
 
+#[tokio::test]
+async fn servers_can_create_the_same_workspace_at_once() {
+    let crm = Crm::new().await;
+    for _ in 0..5 {
+        let subdomain = format!("w{}", Uuid::new_v4().simple());
+        let workspace = crm.db.create_workspace("Shared", &subdomain).await.unwrap();
+        let create = || crm.db.create_workspace_schema(workspace.id);
+        let (a, b, c) = tokio::join!(create(), create(), create());
+        for result in [a, b, c] {
+            result.unwrap();
+        }
+    }
+}
+
 // ----- lists ----------------------------------------------------------------------
 
 fn names(list: &Value, object: &str) -> Vec<String> {
