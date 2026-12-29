@@ -43,13 +43,14 @@ pub struct VoxoraCall {
 }
 
 impl Db {
+    /// Also returns the timeline entry, if it is new.
     pub async fn ingest_voxora_call(
         &self,
         workspace_id: Uuid,
         call: &VoxoraCall,
-    ) -> anyhow::Result<Ingested> {
+    ) -> anyhow::Result<(Ingested, Option<Uuid>)> {
         if call.simulated {
-            return Ok(Ingested::Ignored);
+            return Ok((Ingested::Ignored, None));
         }
         let short = |text: &str| !text.trim().is_empty() && text.len() <= 200;
         if !short(&call.call_id) || !short(&call.status) {
@@ -126,7 +127,7 @@ impl Db {
         };
         // Deleted or erased since: nothing about them is kept.
         let Some((object, record_id)) = target else {
-            return Ok(Ingested::Unmatched);
+            return Ok((Ingested::Unmatched, None));
         };
         let (id, new): (Uuid, bool) = sqlx::query_as(&format!(
             "INSERT INTO {schema}.\"crm$activity\"
@@ -162,9 +163,9 @@ impl Db {
         }
         tx.commit().await?;
         Ok(if new {
-            Ingested::Applied
+            (Ingested::Applied, Some(id))
         } else {
-            Ingested::Duplicate
+            (Ingested::Duplicate, None)
         })
     }
 }

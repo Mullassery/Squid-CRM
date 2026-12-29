@@ -29,7 +29,9 @@ use squid_crm_db::crm::CrmError;
 use uuid::Uuid;
 
 use crate::graphql::has_permission;
-use crate::rest::{csv_response, emit_webhooks, require, require_capability, role_can, Capability};
+use crate::rest::{
+    csv_response, emit_webhooks, require, require_capability, role_can, send_webhooks, Capability,
+};
 use crate::AppState;
 
 const MAX_BULK: usize = 200;
@@ -434,6 +436,7 @@ async fn restore_record(
     {
         return Err(AppError::NotFound("Record not found".into()).into());
     }
+    announce(&state, auth.workspace_id, &object, id, "restored").await;
     Ok(Json(json!({"id": id})))
 }
 
@@ -494,7 +497,7 @@ async fn bulk(
                     "update" => announce(&state, workspace, &object, id, "updated").await,
                     "archive" => announce_gone(&state, workspace, &object, id, true).await,
                     "delete" => announce_gone(&state, workspace, &object, id, false).await,
-                    _ => {}
+                    _ => announce(&state, workspace, &object, id, "restored").await,
                 }
                 done.push(id);
             }
@@ -994,11 +997,10 @@ async fn create_activity(
         .create_activity(auth.workspace_id, &input, &actor, &source)
         .await?;
     if created {
-        let payload = json!({
-            "id": id, "kind": input.kind, "title": input.title, "body": input.body, "source": source,
-            "occurredAt": input.occurred_at, "endsAt": input.ends_at, "targets": input.targets,
-        });
-        emit_webhooks(&state, auth.workspace_id, "activity.created", payload).await;
+        let event = state.db.activity_event(auth.workspace_id, id, true).await?;
+        if let Some(event) = event {
+            emit_webhooks(&state, auth.workspace_id, "activity.created", event).await;
+        }
     }
     let status = if created {
         StatusCode::CREATED
@@ -1612,7 +1614,37 @@ fn rows<T: DeserializeOwned>(bytes: &[u8]) -> Answer<Vec<T>> {
         .collect()
 }
 
-/// No webhooks are sent for these: PyOutreach would hear about its own mail.
+/// The operation a webhook names to get `activity.created` for messages from
+/// PyOutreach and calls from Voxora-Studio too.
+const REPORTED: &str = "activity.reported";
+
+/// Tell webhooks about calls and messages that another of our systems made.
+/// Only those that ask for it: a journey that starts on `activity.created` would
+/// hear about its own mail and start again.
+async fn announce_reported(state: &AppState, workspace_id: Uuid, ids: &[Uuid]) -> Answer<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mut hooks = state.db.list_webhooks(workspace_id).await?;
+    hooks.retain(|hook| hook.operations.iter().any(|name| name == REPORTED));
+    if hooks.is_empty() {
+        return Ok(());
+    }
+    for id in ids {
+        if let Some(event) = state.db.activity_event(workspace_id, *id, false).await? {
+            send_webhooks(
+                state,
+                workspace_id,
+                hooks.clone(),
+                "activity.created",
+                event,
+            )
+            .await;
+        }
+    }
+    Ok(())
+}
+
 async fn ingest_messages(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1620,8 +1652,9 @@ async fn ingest_messages(
 ) -> Answer {
     let auth = require_capability(&state, &headers, Capability::Update).await?;
     let mut counts = [0usize; 4];
+    let mut new = Vec::new();
     for event in rows::<MessageEvent>(&bytes)? {
-        let outcome = state
+        let (outcome, id) = state
             .db
             .ingest_message_event(auth.workspace_id, &event)
             .await?;
@@ -1631,14 +1664,16 @@ async fn ingest_messages(
             Ingested::Unmatched => 2,
             Ingested::Ignored => 3,
         }] += 1;
+        new.extend(id);
     }
+    announce_reported(&state, auth.workspace_id, &new).await?;
     let [applied, duplicates, unmatched, ignored] = counts;
     Ok(Json(
         json!({"applied": applied, "duplicates": duplicates, "unmatched": unmatched, "ignored": ignored}),
     ))
 }
 
-/// Finished calls from Voxora-Studio. No webhooks either, for the same reason.
+/// Finished calls from Voxora-Studio.
 async fn ingest_calls(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1646,13 +1681,16 @@ async fn ingest_calls(
 ) -> Answer {
     let auth = require_capability(&state, &headers, Capability::Update).await?;
     let mut counts = [0usize; 4];
+    let mut new = Vec::new();
     for call in rows::<VoxoraCall>(&bytes)? {
-        let outcome = state
+        let (outcome, id) = state
             .db
             .ingest_voxora_call(auth.workspace_id, &call)
             .await?;
         counts[outcome as usize] += 1;
+        new.extend(id);
     }
+    announce_reported(&state, auth.workspace_id, &new).await?;
     let [applied, updated, unmatched, ignored] = counts;
     Ok(Json(
         json!({"applied": applied, "updated": updated, "unmatched": unmatched, "ignored": ignored}),
@@ -1667,12 +1705,13 @@ async fn ingest_people(
     let auth = require_capability(&state, &headers, Capability::Update).await?;
     let (mut linked, mut unknown) = (0, 0);
     for link in rows::<ExternalPerson>(&bytes)? {
-        if state
+        let known = state
             .db
             .link_external_person(auth.workspace_id, &link)
-            .await?
-        {
+            .await?;
+        if let Some(messages) = known {
             linked += 1;
+            announce_reported(&state, auth.workspace_id, &messages).await?;
         } else {
             unknown += 1;
         }

@@ -424,6 +424,16 @@ async fn channel_event(
     if let Some(lead) = done.lead_created {
         announce(&state, channel.workspace_id, "lead", lead, "created").await;
     }
+    if let Some(id) = done.logged {
+        // Without the text: it is somebody's message, and readable by its id.
+        let event = state
+            .db
+            .activity_event(channel.workspace_id, id, false)
+            .await?;
+        if let Some(event) = event {
+            emit_webhooks(&state, channel.workspace_id, "activity.created", event).await;
+        }
+    }
     Ok(Json(json!({
         "matched": done.matched,
         "leadCreated": done.lead_created,

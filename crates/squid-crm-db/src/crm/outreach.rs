@@ -92,17 +92,19 @@ fn status(events: &[Value]) -> &'static str {
 }
 
 impl Db {
+    /// Also returns the timeline entry, if a person is known for it now and was
+    /// not before.
     pub async fn ingest_message_event(
         &self,
         workspace_id: Uuid,
         event: &MessageEvent,
-    ) -> anyhow::Result<Ingested> {
+    ) -> anyhow::Result<(Ingested, Option<Uuid>)> {
         let Some(verb) = event
             .event_name
             .strip_prefix("message.")
             .filter(|verb| VERBS.contains(verb))
         else {
-            return Ok(Ingested::Ignored);
+            return Ok((Ingested::Ignored, None));
         };
         if event.event_id.is_empty() || event.event_id.len() > 255 || event.customer_id.len() > 255
         {
@@ -128,12 +130,12 @@ impl Db {
         let mut properties = current.as_ref().map_or_else(|| json!({}), |c| c.1.clone());
         let mut events: Vec<Value> = properties["events"].as_array().cloned().unwrap_or_default();
         if events.iter().any(|e| e["id"] == event.event_id.as_str()) {
-            return Ok(Ingested::Duplicate);
+            return Ok((Ingested::Duplicate, None));
         }
         if events.len() >= MAX_EVENTS {
             // Keep the first of each kind; only a repeat may be dropped.
             if events.iter().any(|e| e["verb"] == verb) {
-                return Ok(Ingested::Duplicate);
+                return Ok((Ingested::Duplicate, None));
             }
             events.pop();
         }
@@ -200,6 +202,12 @@ impl Db {
         .bind(&properties)
         .fetch_one(&mut *tx)
         .await?;
+        let waiting: bool = sqlx::query_scalar(&format!(
+            "SELECT NOT EXISTS (SELECT 1 FROM {schema}.\"crm$activity_target\" WHERE activity_id = $1)"
+        ))
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
         // A person id used directly, or the person the Hub named.
         let linked = sqlx::query(&format!(
             "INSERT INTO {schema}.\"crm$activity_target\" (activity_id, object_name, record_id, is_subject)
@@ -215,19 +223,19 @@ impl Db {
         .rows_affected();
         tx.commit().await?;
         Ok(if linked > 0 {
-            Ingested::Applied
+            (Ingested::Applied, waiting.then_some(id))
         } else {
-            Ingested::Unmatched
+            (Ingested::Unmatched, None)
         })
     }
 
     /// Store which person a PyCustomerHub profile is, and link the messages
-    /// that were waiting for it. Returns false if there is no such person.
+    /// that were waiting for it. Returns those, or None if there is no such person.
     pub async fn link_external_person(
         &self,
         workspace_id: Uuid,
         link: &ExternalPerson,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<Option<Vec<Uuid>>> {
         let Ok(person_id) = link.crm_id.parse::<Uuid>() else {
             return Err(invalid("crm_id must be a person id"));
         };
@@ -246,21 +254,21 @@ impl Db {
         .execute(&mut *tx)
         .await?;
         if stored.rows_affected() == 0 {
-            return Ok(false);
+            return Ok(None);
         }
-        sqlx::query(&format!(
+        let linked: Vec<Uuid> = sqlx::query_scalar(&format!(
             "INSERT INTO {schema}.\"crm$activity_target\" (activity_id, object_name, record_id, is_subject)
              SELECT a.id, 'person', $2, true FROM {schema}.\"crm$activity\" a
               WHERE a.source = 'PYOUTREACH' AND a.properties->>'customerId' = $1
                 AND NOT EXISTS (SELECT 1 FROM {schema}.\"crm$activity_target\" t WHERE t.activity_id = a.id)
-             ON CONFLICT DO NOTHING"
+             ON CONFLICT DO NOTHING RETURNING activity_id"
         ))
         .bind(&link.profile_id)
         .bind(person_id)
-        .execute(&mut *tx)
+        .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(true)
+        Ok(Some(linked))
     }
 }
 

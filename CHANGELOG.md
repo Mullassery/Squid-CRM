@@ -5,6 +5,30 @@ on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `activity.reported`: name it in a webhook to get `activity.created` for calls
+  from Voxora-Studio and messages from PyOutreach too. Webhooks on
+  `activity.created` do not get them, so a journey cannot start itself.
+- `activity.created` has a `status`, such as `no_answer`.
+
+### Fixed
+
+- Changes that no webhook was sent for:
+  - restoring a record or lead in the app or through REST, one or many
+    (`<object>.restored`);
+  - a new lead score, also when an objection removes it (`lead.updated`);
+  - calls and messages from phone and message providers (`activity.created`,
+    without the text);
+  - `createPeople`, `updatePeople`, `deletePeople`, `destroyPeople` and
+    `restorePeople` in GraphQL.
+- `activity.created` had no time if the caller gave none, and named objects as the
+  caller had written them.
+- `*.restored` webhooks carry the same CRM fields as `*.created`.
+
+**Before you upgrade:** webhooks on `*`, or that name these events, get more of
+them than before. PyCustomerHub 0.10.0 and older answers 400 to `*.restored`: those deliveries show as failed until it is updated.
+
 ## [0.5.0] - 2026-12-29
 
 **Before you upgrade**

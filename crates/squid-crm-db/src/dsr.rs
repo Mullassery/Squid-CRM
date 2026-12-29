@@ -340,7 +340,7 @@ impl Db {
         }
         // Which rules ran for them.
         let gone: Vec<Uuid> = people.iter().chain(&leads).copied().collect();
-        for table in ["automation_runs", "automation_events"] {
+        for table in ["automation_runs", "automation_events", "lead_score_changes"] {
             sqlx::query(&format!(
                 "DELETE FROM core.{table} WHERE workspace_id = $1 AND record_id = ANY($2)"
             ))

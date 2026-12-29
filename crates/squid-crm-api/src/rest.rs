@@ -1623,6 +1623,13 @@ pub async fn restore_person(
         .await
         .map_err(AppError::Internal)?
         .ok_or_else(|| AppError::NotFound("Record not found".to_string()))?;
+    emit_webhooks(
+        &state,
+        auth.workspace_id,
+        "person.restored",
+        serde_json::to_value(&person).unwrap_or_default(),
+    )
+    .await;
 
     let mut body = json!({ "data": { "restorePerson": person } });
     shape.project(&mut body["data"]["restorePerson"], "person", PERSON_FIELDS)?;
@@ -1913,6 +1920,13 @@ pub async fn restore_company(
         .await
         .map_err(AppError::Internal)?
         .ok_or_else(|| AppError::NotFound("Record not found".to_string()))?;
+    emit_webhooks(
+        &state,
+        auth.workspace_id,
+        "company.restored",
+        serde_json::to_value(&company).unwrap_or_default(),
+    )
+    .await;
     let mut body = json!({ "data": { "restoreCompany": company } });
     shape.project(
         &mut body["data"]["restoreCompany"],
@@ -2272,6 +2286,13 @@ pub async fn restore_opportunity(
         .await
         .map_err(AppError::Internal)?
         .ok_or_else(|| AppError::NotFound("Record not found".to_string()))?;
+    emit_webhooks(
+        &state,
+        auth.workspace_id,
+        "opportunity.restored",
+        serde_json::to_value(&opportunity).unwrap_or_default(),
+    )
+    .await;
     let mut body = json!({ "data": { "restoreOpportunity": opportunity } });
     shape.project(
         &mut body["data"]["restoreOpportunity"],
@@ -2533,6 +2554,13 @@ pub async fn restore_task(
         .await
         .map_err(AppError::Internal)?
         .ok_or_else(|| AppError::NotFound("Record not found".to_string()))?;
+    emit_webhooks(
+        &state,
+        auth.workspace_id,
+        "task.restored",
+        serde_json::to_value(&task).unwrap_or_default(),
+    )
+    .await;
     let mut body = json!({ "data": { "restoreTask": task } });
     shape.project(&mut body["data"]["restoreTask"], "task", TASK_FIELDS)?;
     Ok(Json(body))
@@ -2772,6 +2800,13 @@ pub async fn restore_note(
         .await
         .map_err(AppError::Internal)?
         .ok_or_else(|| AppError::NotFound("Record not found".to_string()))?;
+    emit_webhooks(
+        &state,
+        auth.workspace_id,
+        "note.restored",
+        serde_json::to_value(&note).unwrap_or_default(),
+    )
+    .await;
     let mut body = json!({ "data": { "restoreNote": note } });
     shape.project(&mut body["data"]["restoreNote"], "note", NOTE_FIELDS)?;
     Ok(Json(body))
@@ -3061,6 +3096,13 @@ pub async fn restore_task_target(
         .await
         .map_err(AppError::Internal)?
         .ok_or_else(|| AppError::NotFound("Record not found".to_string()))?;
+    emit_webhooks(
+        &state,
+        auth.workspace_id,
+        "taskTarget.restored",
+        serde_json::to_value(&target).unwrap_or_default(),
+    )
+    .await;
     Ok(Json(json!({ "data": { "restoreTaskTarget": target } })))
 }
 
@@ -3309,6 +3351,13 @@ pub async fn restore_note_target(
         .await
         .map_err(AppError::Internal)?
         .ok_or_else(|| AppError::NotFound("Record not found".to_string()))?;
+    emit_webhooks(
+        &state,
+        auth.workspace_id,
+        "noteTarget.restored",
+        serde_json::to_value(&target).unwrap_or_default(),
+    )
+    .await;
     Ok(Json(json!({ "data": { "restoreNoteTarget": target } })))
 }
 
@@ -3545,7 +3594,7 @@ pub(crate) async fn send_webhooks(
     if hooks.is_empty() {
         return;
     }
-    if let Some((object, "created" | "updated")) = operation.split_once('.') {
+    if let Some((object, "created" | "updated" | "restored")) = operation.split_once('.') {
         let id = payload
             .get("id")
             .and_then(|id| id.as_str())

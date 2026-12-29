@@ -120,7 +120,8 @@ impl Db {
     }
 
     /// Work out scores again; of all leads without `ids`. Converted leads keep
-    /// the score they were converted with.
+    /// the score they were converted with. Returns how many changed; those with
+    /// another score wait for `take_score_changes`.
     pub(crate) async fn rescore_leads(
         &self,
         workspace_id: Uuid,
@@ -141,7 +142,8 @@ impl Db {
         // Somebody who objected to it is not scored.
         let allowed = super::unrestricted_sql("t");
         let mut sql: QueryBuilder<'_, Postgres> = QueryBuilder::new(format!(
-            "UPDATE {schema}.lead l SET score = s.score, score_reasons = s.reasons FROM (SELECT t.id, "
+            "WITH changed AS (UPDATE {schema}.lead l SET score = s.score, score_reasons = s.reasons
+               FROM (SELECT t.id, t.score AS before, "
         ));
         if rules.is_empty() {
             sql.push(format!(
@@ -177,10 +179,47 @@ impl Db {
         if !rules.is_empty() {
             sql.push(" GROUP BY t.id");
         }
+        // An archived lead is not announced: receivers would take it for a live
+        // one. Its score goes with `lead.restored`.
         sql.push(
-            ") s WHERE l.id = s.id AND (l.score, l.score_reasons) IS DISTINCT FROM (s.score, s.reasons)",
+            ") s WHERE l.id = s.id AND (l.score, l.score_reasons) IS DISTINCT FROM (s.score, s.reasons)
+               RETURNING l.id, l.deleted_at IS NULL AND s.before IS DISTINCT FROM s.score AS announce),
+             queued AS (INSERT INTO core.lead_score_changes (workspace_id, record_id)
+               SELECT w.workspace_id, c.id FROM changed c, (SELECT ",
+        )
+        .push_bind(workspace_id)
+        .push(
+            "::uuid AS workspace_id) w
+                WHERE c.announce AND EXISTS (SELECT 1 FROM core.webhooks h
+                       WHERE h.workspace_id = w.workspace_id AND h.deleted_at IS NULL
+                         AND 'lead.updated' = ANY(h.operations))
+                ORDER BY c.id
+               ON CONFLICT DO NOTHING)
+             SELECT count(*) FROM changed",
         );
-        Ok(sql.build().execute(&self.pool).await?.rows_affected())
+        let changed: i64 = sql.build_query_scalar().fetch_one(&self.pool).await?;
+        Ok(changed as u64)
+    }
+
+    /// Up to `limit` leads whose new score has not been announced, oldest first.
+    /// They count as announced from then on.
+    pub async fn take_score_changes(
+        &self,
+        workspace: Option<Uuid>,
+        limit: i64,
+    ) -> anyhow::Result<Vec<(Uuid, Uuid)>> {
+        Ok(sqlx::query_as(
+            "DELETE FROM core.lead_score_changes c USING (
+                 SELECT workspace_id, record_id FROM core.lead_score_changes
+                  WHERE $1::uuid IS NULL OR workspace_id = $1
+                  ORDER BY changed_at LIMIT $2 FOR UPDATE SKIP LOCKED) d
+              WHERE c.workspace_id = d.workspace_id AND c.record_id = d.record_id
+             RETURNING c.workspace_id, c.record_id",
+        )
+        .bind(workspace)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     /// For rules that depend on time: "no contact for 14 days" comes true

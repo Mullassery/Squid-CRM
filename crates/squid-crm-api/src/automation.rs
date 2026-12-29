@@ -12,11 +12,12 @@ use squid_crm_auth::AuthContext;
 use squid_crm_core::{AppError, AppResult};
 use squid_crm_db::crm::automation::RuleInput;
 use squid_crm_db::crm::scoring::ScoreRule;
+use squid_crm_db::crm::CrmError;
 use uuid::Uuid;
 
 use crate::crm::{announce, body, record_payload, Answer};
 use crate::graphql::has_permission;
-use crate::rest::{require, require_capability, send_webhooks, Capability};
+use crate::rest::{emit_webhooks, require, require_capability, send_webhooks, Capability};
 use crate::AppState;
 
 pub fn routes() -> Router<AppState> {
@@ -209,6 +210,33 @@ pub async fn run_automations(state: &AppState, workspace: Option<Uuid>) -> anyho
     Ok(more)
 }
 
+/// Leads announced in one go. Rules can change every score at once, and a
+/// receiver should not get them all in the same second.
+const SCORES_AT_ONCE: i64 = 100;
+
+/// Send `lead.updated` for leads whose score changed.
+pub async fn announce_scores(state: &AppState, workspace: Option<Uuid>) -> anyhow::Result<()> {
+    for (workspace_id, lead) in state
+        .db
+        .take_score_changes(workspace, SCORES_AT_ONCE)
+        .await?
+    {
+        match state.db.read_record(workspace_id, "lead", lead).await {
+            Ok(mut record) if record["archivedAt"].is_null() => {
+                let mut fields = record["fields"].take();
+                fields["id"] = json!(lead);
+                emit_webhooks(state, workspace_id, "lead.updated", fields).await;
+            }
+            // Archived meanwhile.
+            Ok(_) => {}
+            // Gone meanwhile, or not readable: the others still go out.
+            Err(error) if error.downcast_ref::<CrmError>().is_some() => {}
+            Err(error) => tracing::error!(%error, %lead, "score could not be announced"),
+        }
+    }
+    Ok(())
+}
+
 pub async fn run_automation_worker(state: AppState) {
     let mut ticker = tokio::time::interval(std::time::Duration::from_secs(2));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -235,6 +263,9 @@ pub async fn run_automation_worker(state: AppState) {
                     break;
                 }
             }
+        }
+        if let Err(error) = announce_scores(&state, None).await {
+            tracing::error!(%error, "scores could not be announced");
         }
     }
 }

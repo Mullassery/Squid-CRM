@@ -72,6 +72,8 @@ pub struct Reported {
     /// People and leads it was logged on.
     pub matched: usize,
     pub lead_created: Option<Uuid>,
+    /// The timeline entry, if this was the first report about it.
+    pub logged: Option<Uuid>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -499,7 +501,7 @@ impl Db {
             (_, true) => "Message received",
             (_, false) => "Message sent",
         };
-        let id: Uuid = sqlx::query_scalar(&format!(
+        let (id, new): (Uuid, bool) = sqlx::query_as(&format!(
             "INSERT INTO {schema}.\"crm$activity\"
                 (kind, title, body, occurred_at, source, external_id, actor, properties)
              VALUES ($1, $2, $3, COALESCE($4, now()), $5, $6, $7, $8)
@@ -509,7 +511,7 @@ impl Db {
                 actor = CASE WHEN EXCLUDED.actor->>'type' = 'USER' THEN EXCLUDED.actor
                              ELSE \"crm$activity\".actor END,
                 properties = EXCLUDED.properties, updated_at = now()
-             RETURNING id"
+             RETURNING id, xmax = 0"
         ))
         .bind(&channel.kind)
         .bind(title)
@@ -536,6 +538,7 @@ impl Db {
         Ok(Reported {
             matched: targets.len(),
             lead_created,
+            logged: new.then_some(id),
         })
     }
 }

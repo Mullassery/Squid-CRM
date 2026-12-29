@@ -1915,7 +1915,7 @@ async fn webhooks_carry_the_new_fields_and_nothing_the_hub_refuses() {
     crm.create("lead", json!({"firstName": "L"})).await;
     crm.post(
         "/rest/crm/activities",
-        json!({"kind": "CALL", "targets": [{"object": "person", "id": person}]}),
+        json!({"kind": "CALL", "targets": [{"object": "people", "id": person}]}),
     )
     .await
     .ok();
@@ -1978,6 +1978,188 @@ async fn webhooks_carry_the_new_fields_and_nothing_the_hub_refuses() {
         .map(|(e, _)| e)
         .collect();
     assert_eq!(events, ["lead.created", "activity.created"]);
+    let call = &crm.deliveries(named).await[1].1;
+    assert!(
+        call["occurredAt"].is_string(),
+        "also if nobody gave a time: {call}"
+    );
+    assert_eq!(
+        call["targets"],
+        json!([{"object": "person", "id": person}]),
+        "by its own name, however the caller wrote it"
+    );
+}
+
+#[tokio::test]
+async fn restoring_is_announced_however_it_is_done() {
+    let crm = Crm::new().await;
+    let hook = crm.hook(&["*", "lead.restored"]).await;
+    let mut wanted = Vec::new();
+    for (object, path, name) in [
+        ("person", "people", "firstName"),
+        ("company", "companies", "name"),
+        ("opportunity", "opportunities", "name"),
+        ("task", "tasks", "title"),
+        ("note", "notes", "title"),
+        ("lead", "", "firstName"),
+    ] {
+        let mut values = json!({ name: "R" });
+        if object == "person" {
+            values["leadSource"] = json!("Web");
+        }
+        let id = crm.create(object, values).await;
+        let archive = || async {
+            crm.delete(&format!("/rest/crm/records/{object}/{id}"))
+                .await
+                .ok();
+        };
+        archive().await;
+        crm.post(
+            &format!("/rest/crm/records/{object}/{id}/restore"),
+            json!({}),
+        )
+        .await
+        .ok();
+        wanted.push((object, id.clone()));
+        archive().await;
+        crm.post(
+            &format!("/rest/crm/bulk/{object}"),
+            json!({"action": "restore", "ids": [id]}),
+        )
+        .await
+        .ok();
+        wanted.push((object, id.clone()));
+        if !path.is_empty() {
+            archive().await;
+            crm.patch(&format!("/rest/{path}/{id}/restore"), json!({}))
+                .await
+                .ok();
+            wanted.push((object, id));
+        }
+    }
+    let sent = crm.deliveries(hook).await;
+    let restored: Vec<&(String, Value)> = sent
+        .iter()
+        .filter(|(e, _)| e.ends_with(".restored"))
+        .collect();
+    assert_eq!(restored.len(), wanted.len(), "{restored:?}");
+    for ((event, data), (object, id)) in restored.iter().zip(&wanted) {
+        assert_eq!(event, &format!("{object}.restored"));
+        assert_eq!(data["id"], json!(id));
+        // The record, not only its id.
+        assert!(data["createdAt"].is_string() || *object == "lead", "{data}");
+        match *object {
+            "lead" => assert_eq!(data["firstName"], "R"),
+            "person" => assert_eq!(data["leadSource"], "Web", "{data}"),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn changing_many_people_at_once_is_announced() {
+    let crm = Crm::new().await;
+    let hook = crm.hook(&["*"]).await;
+    let run = |query: &str| {
+        let query = query.to_string();
+        let crm = &crm;
+        async move {
+            let answer = crm.post("/graphql", json!({ "query": query })).await.ok();
+            assert!(answer.get("errors").is_none(), "{answer}");
+        }
+    };
+    let these = r#"filter: {name: {lastName: {eq: "Many"}}}"#;
+    run(r#"mutation { createPeople(data: [{name: {firstName: "A", lastName: "Many"}}, {name: {firstName: "B", lastName: "Many"}}]) { id } }"#).await;
+    run(&format!(
+        "mutation {{ updatePeople(data: {{jobTitle: \"T\"}}, {these}) {{ id }} }}"
+    ))
+    .await;
+    run(&format!("mutation {{ deletePeople({these}) {{ id }} }}")).await;
+    run(&format!("mutation {{ restorePeople({these}) {{ id }} }}")).await;
+    run(&format!("mutation {{ destroyPeople({these}) {{ id }} }}")).await;
+    let names: Vec<String> = crm
+        .deliveries(hook)
+        .await
+        .into_iter()
+        .map(|(e, _)| e)
+        .collect();
+    let wanted: Vec<String> = ["created", "updated", "soft_deleted", "restored", "deleted"]
+        .iter()
+        .flat_map(|action| vec![format!("person.{action}"); 2])
+        .collect();
+    assert_eq!(names, wanted);
+}
+
+#[tokio::test]
+async fn a_new_score_is_announced_once() {
+    let crm = Crm::new().await;
+    let (hook, all) = (crm.hook(&["lead.updated"]).await, crm.hook(&["*"]).await);
+    let scores = || async {
+        squid_crm_api::automation::announce_scores(&crm.state, Some(crm.workspace))
+            .await
+            .unwrap();
+        let sent = crm.deliveries(hook).await;
+        sent.into_iter()
+            .map(|(_, d)| (d["id"].as_str().unwrap().to_string(), d["score"].clone()))
+            .collect::<Vec<_>>()
+    };
+    let rules = |points: i32| {
+        json!({"rules": [{"name": "Named", "points": points,
+                          "filter": {"field": "firstName", "operator": "eq", "value": "Ada"}}]})
+    };
+    let lead = crm.create("lead", json!({"firstName": "Ada"})).await;
+    let archived = crm.create("lead", json!({"firstName": "Ada"})).await;
+    crm.delete(&format!("/rest/crm/records/lead/{archived}"))
+        .await
+        .ok();
+    crm.put("/rest/crm/lead-scoring", rules(30)).await.ok();
+    let mut wanted = vec![(lead.clone(), json!(30))];
+    assert_eq!(scores().await, wanted, "not the archived lead");
+    assert_eq!(scores().await, wanted, "once");
+
+    // The same score for another reason is no news.
+    let mut renamed = rules(30);
+    renamed["rules"][0]["name"] = json!("Called Ada");
+    crm.put("/rest/crm/lead-scoring", renamed).await.ok();
+    assert_eq!(scores().await, wanted);
+
+    // Two changes before it is sent: only the last.
+    crm.put("/rest/crm/lead-scoring", rules(40)).await.ok();
+    crm.put("/rest/crm/lead-scoring", rules(50)).await.ok();
+    wanted.push((lead.clone(), json!(50)));
+    assert_eq!(scores().await, wanted);
+
+    // Archived before it is sent: a receiver would take it for a live lead.
+    crm.put("/rest/crm/lead-scoring", rules(60)).await.ok();
+    crm.delete(&format!("/rest/crm/records/lead/{lead}"))
+        .await
+        .ok();
+    assert_eq!(scores().await, wanted);
+    crm.post(&format!("/rest/crm/records/lead/{lead}/restore"), json!({}))
+        .await
+        .ok();
+
+    // Somebody who objects has no score, and receivers hear of it.
+    crm.db
+        .dsr_restrict(
+            crm.workspace,
+            &[lead.parse().unwrap()],
+            &["direct_marketing".into()],
+            "r",
+        )
+        .await
+        .unwrap();
+    wanted.push((lead, Value::Null));
+    assert_eq!(scores().await, wanted);
+    crm.automate().await;
+    assert_eq!(scores().await, wanted, "sending one starts no other");
+    let names: Vec<String> = crm
+        .deliveries(all)
+        .await
+        .into_iter()
+        .map(|(e, _)| e)
+        .collect();
+    assert!(names.iter().all(|e| !e.starts_with("lead.")), "{names:?}");
 }
 
 #[tokio::test]
@@ -1987,6 +2169,7 @@ async fn pyoutreach_mail_shows_on_the_contact() {
     let hook = crm.hook(&["*", "activity.created"]).await;
     let person = crm.create("person", json!({"firstName": "Ada"})).await;
     let events = crm.deliveries(hook).await.len();
+    let reported = crm.hook(&["activity.reported"]).await;
     let (message, profile) = (Uuid::new_v4(), Uuid::new_v4());
     // Rows as PyReverseETL's webhook destination posts them.
     let event = |n: i32, name: &str, customer: &str, message: Uuid| {
@@ -2089,6 +2272,22 @@ async fn pyoutreach_mail_shows_on_the_contact() {
     assert_eq!(crm.titles("person", sent).await, ["Ada"]);
     // Nothing goes back out: PyOutreach would hear about its own mail.
     assert_eq!(crm.deliveries(hook).await.len(), events);
+    // Unless asked for by name. Once for each message, when somebody is known
+    // for it, however many events it has.
+    let sent = crm.deliveries(reported).await;
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    for (event, data) in &sent {
+        assert_eq!(event, "activity.created");
+        assert_eq!(
+            (&data["kind"], &data["source"], &data["targets"]),
+            (
+                &json!("EMAIL"),
+                &json!("PYOUTREACH"),
+                &json!([{"object": "person", "id": person}])
+            )
+        );
+    }
+    assert_eq!(sent[1].1["occurredAt"], "2026-02-01T10:01:00Z");
     crm.call(
         &key,
         "POST",
@@ -2872,6 +3071,7 @@ async fn calls_are_logged_on_whoever_has_the_number() {
     let mut done = ringing.clone();
     done["CallStatus"] = json!("completed");
     done["CallDuration"] = json!("42");
+    let hook = crm.hook(&["lead.created", "activity.created"]).await;
     // The end of the call overtakes its start.
     for report in [done, ringing] {
         let reply = crm.public("POST", &path, Some(report)).await.ok();
@@ -2883,6 +3083,12 @@ async fn calls_are_logged_on_whoever_has_the_number() {
     assert_eq!(calls[0]["title"], "Outgoing call");
     assert_eq!(calls[0]["properties"]["status"], "completed");
     assert_eq!(calls[0]["properties"]["durationSeconds"], 42);
+    let sent = crm.deliveries(hook).await;
+    assert_eq!(sent.len(), 1, "one call: {sent:?}");
+    assert_eq!(
+        (&sent[0].1["kind"], &sent[0].1["targets"]),
+        (&json!("CALL"), &json!([{"object": "person", "id": person}]))
+    );
 
     // An unknown caller becomes one lead, however often they call.
     for sid in ["CA2", "CA3"] {
@@ -2893,6 +3099,12 @@ async fn calls_are_logged_on_whoever_has_the_number() {
     let leads = crm.post("/rest/crm/query/lead", json!({})).await.ok();
     assert_eq!(leads["total"], 1);
     assert_eq!(leads["records"][0]["title"], "+442079460958");
+    let sent = crm.deliveries(hook).await;
+    let names: Vec<&str> = sent[1..].iter().map(|(e, _)| e.as_str()).collect();
+    assert_eq!(
+        names,
+        ["lead.created", "activity.created", "activity.created"]
+    );
     // Somebody we called ourselves does not.
     let unknown = crm
         .public("POST", &path, Some(json!({"CallSid": "CA4", "Direction": "outbound-api", "From": "+14155550100", "To": "+33142685300"})))
@@ -3227,6 +3439,10 @@ async fn voxora_calls_are_contact_only_if_real_and_answered() {
                 .await
         }
     };
+    let (echo, reported) = (
+        crm.hook(&["*", "activity.created"]).await,
+        crm.hook(&["activity.reported"]).await,
+    );
     let address = email("called");
     let lead = crm
         .create("lead", json!({"firstName": "Ada", "email": address}))
@@ -3275,6 +3491,26 @@ async fn voxora_calls_are_contact_only_if_real_and_answered() {
     assert_eq!(last["source"], "VOXORA");
     assert_eq!(last["properties"]["durationSeconds"], 95);
     assert!(!last.to_string().contains("secret"));
+
+    // Told once about each real call, and only to who asks for them.
+    let sent = crm.deliveries(reported).await;
+    let told: Vec<(&Value, &Value, &Value)> = sent
+        .iter()
+        .map(|(_, d)| (&d["status"], &d["occurredAt"], &d["targets"]))
+        .collect();
+    let (at, who) = (
+        json!("2026-12-01T10:00:00.123456Z"),
+        json!([{"object": "lead", "id": lead}]),
+    );
+    assert_eq!(
+        told,
+        [
+            (&json!("no_answer"), &at, &who),
+            (&json!("completed"), &at, &who)
+        ]
+    );
+    assert!(!format!("{sent:?}").contains("secret"));
+    assert!(crm.deliveries(echo).await.is_empty());
 
     for wrong in [
         json!({"callId": "c3", "status": "completed"}),
