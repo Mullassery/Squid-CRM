@@ -66,6 +66,8 @@ on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- YAML files are read and written by a maintained library. Configuration exports
+  and schedules from earlier releases keep their meaning.
 - `createApiKey` with an unknown `roleId` fails; it used to create a key with the
   caller's own role.
 - `/rest/opportunities`, its CSV import and GraphQL ask for the fields a stage
