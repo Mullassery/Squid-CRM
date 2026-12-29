@@ -46,6 +46,8 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
+    // Visitors of a web form have no session to ask for.
+    if (window.location.pathname.startsWith("/f/")) return;
     void refresh();
   }, [refresh]);
 

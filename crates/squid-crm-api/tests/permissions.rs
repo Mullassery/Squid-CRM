@@ -78,6 +78,7 @@ impl World {
                 s3: None,
                 http_job_allow_private: true,
                 http_job_allowed_hosts: Vec::new(),
+                ai: None,
             },
         );
         Self {

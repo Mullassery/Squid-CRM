@@ -21,7 +21,7 @@ use squid_crm_core::{
     CreateOpportunityInput, CreatePersonInput, CreateTaskInput, CreateTaskTargetInput, DateOp,
     FilterExpr, FindManyResponse, Note, NoteTarget, Opportunity, PageInfo, StringOp, Task,
     TaskTarget, UpdateCompanyInput, UpdateNoteInput, UpdateNoteTargetInput, UpdateOpportunityInput,
-    UpdatePersonInput, UpdateTaskInput, UpdateTaskTargetInput, UuidOp,
+    UpdatePersonInput, UpdateTaskInput, UpdateTaskTargetInput, UuidOp, WebhookRecord,
 };
 use squid_crm_db::{OrderTerm, PersonColumn};
 use uuid::Uuid;
@@ -490,7 +490,7 @@ pub(crate) fn csv_response(rows: Vec<Vec<String>>) -> AppResult<axum::response::
 // Audiences are persisted `FilterExpr` segmentation; membership is always
 // re-materialized through the same compile path used by /rest/people, and
 // exports are versioned snapshots. This surface is intentionally separate
-// from the Twenty-style /rest/* object routes.
+// from the /rest/* object routes.
 
 #[derive(Debug, Deserialize)]
 pub struct CreateAudienceInput {
@@ -3416,14 +3416,16 @@ const WEBHOOK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Events a `*` subscription does not include. PyCustomerHub rejects objects
 /// it does not know, so these go only to webhooks that name them.
 fn named_only(operation: &str) -> bool {
-    operation.starts_with("lead.") || operation.starts_with("activity.")
+    ["lead.", "activity.", "form.", "automation."]
+        .iter()
+        .any(|object| operation.starts_with(object))
 }
 
 pub(crate) async fn emit_webhooks(
     state: &AppState,
     workspace_id: Uuid,
     operation: &str,
-    mut payload: serde_json::Value,
+    payload: serde_json::Value,
 ) {
     let Ok(mut hooks) = state.db.list_webhooks(workspace_id).await else {
         return;
@@ -3433,6 +3435,17 @@ pub(crate) async fn emit_webhooks(
             .iter()
             .any(|value| value == operation || (value == "*" && !named_only(operation)))
     });
+    send_webhooks(state, workspace_id, hooks, operation, payload).await;
+}
+
+/// Sign, log and deliver an event to these webhooks.
+pub(crate) async fn send_webhooks(
+    state: &AppState,
+    workspace_id: Uuid,
+    hooks: Vec<WebhookRecord>,
+    operation: &str,
+    mut payload: serde_json::Value,
+) {
     if hooks.is_empty() {
         return;
     }
@@ -3889,6 +3902,7 @@ async fn execute_job(state: &AppState, job: &squid_crm_db::JobRecord) -> AppResu
                 .map_err(AppError::Internal)?;
             Ok(())
         }
+        "automation.webhook" => crate::automation::send_webhook(state, job).await,
         "webhook.replay" => {
             let id = job
                 .payload

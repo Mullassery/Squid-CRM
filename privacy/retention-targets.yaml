@@ -31,3 +31,20 @@ targets:
     purpose: customer_relationship_management
     clock: person.deleted_at
     actions: [DELETE]
+  - id: stale_leads
+    description: >-
+      Leads that were never converted, with nothing changed or logged since the
+      cutoff. Hard-deletes them with their form submissions and timeline.
+    data_category: direct_identifier
+    purpose: customer_relationship_management
+    clock: lead.updated_at
+    actions: [DELETE]
+  - id: reported_calls_and_messages
+    description: >-
+      Calls and messages reported by a phone or messaging provider: numbers,
+      message text and links to recordings. The recordings themselves are with
+      the provider.
+    data_category: communications
+    purpose: customer_relationship_management
+    clock: crm$activity.occurred_at
+    actions: [DELETE]

@@ -140,11 +140,18 @@ const CORE_JOBS_SQL: &str = include_str!("../migrations/core/0014_jobs.sql");
 const CORE_AUDIENCES_SQL: &str = include_str!("../migrations/core/0015_audiences.sql");
 const CORE_DSR_SQL: &str = include_str!("../migrations/core/0016_dsr.sql");
 const CORE_RETENTION_SQL: &str = include_str!("../migrations/core/0017_retention.sql");
+const CORE_AUTOMATION_SQL: &str = include_str!("../migrations/core/0020_automation.sql");
 const CORE_CRM_SQL: &str = include_str!("../migrations/core/0018_crm_workspace.sql");
 const WORKSPACE_CRM_SQL: &str = include_str!("../migrations/workspace/0009_crm_workspace.sql");
 /// Version recorded in `core.workspace_migrations` for `WORKSPACE_CRM_SQL`.
 const WORKSPACE_CRM_VERSION: i32 = 9;
 const WORKSPACE_LEAD_SQL: &str = include_str!("../migrations/workspace/0010_lead.sql");
+const WORKSPACE_AUTOMATION_SQL: &str = include_str!("../migrations/workspace/0011_automation.sql");
+const WORKSPACE_QUALIFICATION_SQL: &str =
+    include_str!("../migrations/workspace/0012_lead_qualification.sql");
+/// Version recorded for `WORKSPACE_AUTOMATION_SQL` and
+/// `WORKSPACE_QUALIFICATION_SQL`; the newest workspace migration.
+const WORKSPACE_AUTOMATION_VERSION: i32 = 12;
 
 #[derive(Debug, Clone)]
 pub struct WebhookDeliveryRecord {
@@ -561,6 +568,8 @@ impl Db {
             CORE_AUDIENCES_SQL,
             CORE_DSR_SQL,
             CORE_RETENTION_SQL,
+            // Before the CRM functions, which call into it.
+            CORE_AUTOMATION_SQL,
             CORE_CRM_SQL,
             CORE_INVITATIONS_SQL,
         ] {
@@ -591,7 +600,7 @@ impl Db {
                                  WHERE m.workspace_id = w.id AND m.version = $1)
               ORDER BY w.created_at",
         )
-        .bind(WORKSPACE_CRM_VERSION)
+        .bind(WORKSPACE_AUTOMATION_VERSION)
         .fetch_all(&self.pool)
         .await?;
         for workspace_id in &pending {
@@ -601,7 +610,7 @@ impl Db {
         Ok(pending.len())
     }
 
-    /// Apply the CRM workspace migration unless it is already recorded.
+    /// Apply the CRM workspace migrations that are not recorded yet.
     async fn apply_workspace_crm(&self, workspace_id: Uuid, schema: &str) -> anyhow::Result<()> {
         let mut tx = self.pool.begin().await?;
         // Core migrations replace the functions these triggers refer to, and
@@ -638,6 +647,31 @@ impl Db {
             .await?;
             if !taken {
                 let sql = WORKSPACE_LEAD_SQL.replace("{{schema}}", schema);
+                (&mut *tx).execute(sql.as_str()).await?;
+            }
+        }
+        let claimed = sqlx::query(
+            "INSERT INTO core.workspace_migrations (workspace_id, version) VALUES ($1, $2)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(workspace_id)
+        .bind(WORKSPACE_AUTOMATION_VERSION)
+        .execute(&mut *tx)
+        .await?;
+        if claimed.rows_affected() == 1 {
+            let sql = WORKSPACE_AUTOMATION_SQL.replace("{{schema}}", schema);
+            (&mut *tx).execute(sql.as_str()).await?;
+            // Only the built-in table has these; a custom object may share its name.
+            let built_in: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = $1 AND table_name = 'lead'
+                      AND column_name = 'converted_opportunity_id')",
+            )
+            .bind(schema)
+            .fetch_one(&mut *tx)
+            .await?;
+            if built_in {
+                let sql = WORKSPACE_QUALIFICATION_SQL.replace("{{schema}}", schema);
                 (&mut *tx).execute(sql.as_str()).await?;
             }
         }

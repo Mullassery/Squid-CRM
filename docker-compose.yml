@@ -40,6 +40,11 @@ services:
       REDIS_URL: redis://redis:6379
       # Optional: enables /api/dsr/tasks. SQUID_DSR_SECRET is the pre-rename name.
       SQUID_CRM_DSR_SECRET: ${SQUID_CRM_DSR_SECRET:-${SQUID_DSR_SECRET:-}}
+      # Optional: AI summaries and filters. See .env.example.
+      SQUID_CRM_AI_PROVIDER: ${SQUID_CRM_AI_PROVIDER:-}
+      SQUID_CRM_AI_API_KEY: ${SQUID_CRM_AI_API_KEY:-}
+      SQUID_CRM_AI_MODEL: ${SQUID_CRM_AI_MODEL:-}
+      SQUID_CRM_AI_BASE_URL: ${SQUID_CRM_AI_BASE_URL:-}
     ports:
       - "${SERVER_PORT:-3000}:3000"
     depends_on:

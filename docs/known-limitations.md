@@ -9,7 +9,10 @@ The working checklist is `docs/internal/TODO.md`.
 |------|--------|----------|
 | Generated GraphQL types for custom objects | Generic JSON GraphQL CRUD (`customObjectRecords`) exists, but no metadata-generated typed GraphQL schema/routes. |
 | OpenAPI depth | `/openapi.json` emits an OpenAPI 3.1 skeleton for the supported routes; bodies are generic objects, not full field-level schemas. |
-| Workflow engine | No workflow definitions, triggers, actions, or runs. | Not started |
+| Automation rules | Up to 100 rules per workspace and 10 actions per rule. No branches, waits or approvals. Rules do not run on tasks and notes. A server that stops between doing an action and noting it does that action again. | Partial |
+| Response deadlines | Count around the clock; there are no office hours. | Partial |
+| Calls and messages | Reported by the provider, not made or sent here. Numbers match by their last ten digits, so two countries can collide; the timeline shows the full number. | Partial |
+| Web forms | A hidden field, a one-time token and a minimum time stop simple bots. No CAPTCHA, no file uploads, no confirmation of the address. Each form takes 60 answers a minute; limits by address belong at the proxy. | Partial |
 | Background jobs / cron (Redis/BullMQ parity) | Durable `core.jobs` queue exists with `http.request` primitive; no Redis-backed distributed queue or cron scheduler. | Not started |
 | OAuth / Google / Microsoft / SAML / OIDC | SSO/SAML/OIDC are `@license Enterprise` and excluded. OAuth strategies not implemented. | Excluded (licence) / not started |
 | 2FA / captcha | Not implemented. | Not started |
@@ -18,7 +21,7 @@ The working checklist is `docs/internal/TODO.md`.
 | MCP endpoint | Deferred. | Deferred |
 | Route triggers | Deferred. | Deferred |
 | Apps / extension platform | Deferred (SDK is MIT). | Deferred |
-| AI providers / agents | Deferred. | Deferred |
+| AI | Summaries and filters on request, through one provider for the whole server. Email addresses, phone numbers and links are cut out by pattern, so unusual spellings can get through. No agents. | Partial |
 | Email integrations (Gmail/Graph/IMAP/SMTP) | Not implemented. | Not started |
 | Calendar integrations | Not implemented. | Not started |
 | Connected accounts | Not implemented. | Not started |

@@ -421,6 +421,16 @@ impl Db {
         .bind(opportunity)
         .execute(&mut *tx)
         .await?;
+        // A restriction or objection follows the person.
+        sqlx::query(
+            "INSERT INTO core.processing_restrictions (workspace_id, person_id, scope, request_id, created_at)
+             SELECT workspace_id, $2, scope, request_id, created_at FROM core.processing_restrictions
+              WHERE person_id = $1 ON CONFLICT DO NOTHING",
+        )
+        .bind(id)
+        .bind(person.0)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(Converted {
             person,

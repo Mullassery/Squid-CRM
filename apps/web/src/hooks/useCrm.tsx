@@ -40,7 +40,7 @@ const CrmContext = createContext<CrmContextValue | null>(null);
 const NOTHING: CrmConfig = {
   leads: false,
   memberId: null,
-  can: { read: false, update: false, archive: false, destroy: false, shareViews: false, configure: false },
+  can: { read: false, update: false, archive: false, destroy: false, shareViews: false, configure: false, automate: false, connect: false },
 };
 
 export function CrmProvider({ children }: { children: React.ReactNode }) {

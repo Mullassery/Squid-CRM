@@ -7,7 +7,7 @@ use axum::http::{header, Request, StatusCode};
 use axum::Router;
 use serde_json::{json, Value};
 use squid_crm_api::{app, AppState};
-use squid_crm_core::{Config, Role};
+use squid_crm_core::{AiConfig, AiProvider, Config, Role};
 use squid_crm_db::Db;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -69,6 +69,7 @@ impl Crm {
                 s3: None,
                 http_job_allow_private: true,
                 http_job_allowed_hosts: Vec::new(),
+                ai: None,
             },
         );
         let app = app(state.clone());
@@ -142,6 +143,39 @@ impl Crm {
     }
     async fn patch(&self, path: &str, body: Value) -> Reply {
         self.call(&self.cookie, "PATCH", path, Some(body)).await
+    }
+    async fn put(&self, path: &str, body: Value) -> Reply {
+        self.call(&self.cookie, "PUT", path, Some(body)).await
+    }
+    /// A request nobody signed in for.
+    async fn public(&self, method: &str, path: &str, body: Option<Value>) -> Reply {
+        self.call("other=1", method, path, body).await
+    }
+    /// Carry out everything rules have to do in this workspace.
+    async fn automate(&self) {
+        for _ in 0..50 {
+            if !squid_crm_api::automation::run_automations(&self.state, Some(self.workspace))
+                .await
+                .unwrap()
+            {
+                return;
+            }
+        }
+        panic!("rules never came to an end");
+    }
+    async fn rule(&self, rule: Value) -> String {
+        self.post("/rest/crm/automations", rule).await.ok()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+    async fn runs(&self, rule: &str) -> Vec<Value> {
+        self.get(&format!("/rest/crm/automations/runs?ruleId={rule}"))
+            .await
+            .ok()["runs"]
+            .as_array()
+            .unwrap()
+            .clone()
     }
     async fn delete(&self, path: &str) -> Reply {
         self.call(&self.cookie, "DELETE", path, None).await
@@ -2152,7 +2186,7 @@ async fn older_workspaces_are_upgraded_once_and_keep_their_lead_object() {
     let deal = crm.create("opportunity", json!({"name": "Old deal"})).await;
     // Put the workspace back to how release 0.4 left it, with its own `lead`.
     crm.sql(
-        "DROP TABLE {s}.lead;
+        "DROP TABLE {s}.\"crm$form_submission\"; DROP TABLE {s}.lead;
          DROP TRIGGER \"crm$stage_sync\" ON {s}.opportunity; DROP TRIGGER \"crm$stage_log\" ON {s}.opportunity;
          DROP TRIGGER \"crm$activity_log\" ON {s}.opportunity;
          ALTER TABLE {s}.opportunity DROP COLUMN pipeline_id, DROP COLUMN pipeline_stage_id, DROP COLUMN stage_entered_at,
@@ -2214,4 +2248,1040 @@ async fn older_workspaces_are_upgraded_once_and_keep_their_lead_object() {
         kinds(&crm.timeline("opportunity", &deal).await),
         ["STAGE_CHANGED"]
     );
+}
+
+// ----- rules, scores, forms and channels ---------------------------------------
+
+fn is(field: &str, value: &str) -> Value {
+    json!({"op": "and", "conditions": [{"field": field, "operator": "eq", "value": [value]}]})
+}
+
+#[tokio::test]
+async fn rules_share_leads_out_and_say_what_they_did() {
+    let crm = Crm::new().await;
+    let (_, second) = crm.second_member().await;
+    let rule = crm
+        .rule(json!({
+            "name": "Share web leads", "object": "lead", "trigger": {"type": "created"},
+            "filter": is("leadSource", "Web"),
+            "actions": [
+                {"type": "assign", "members": [crm.member, second], "strategy": "roundRobin", "respondWithinMinutes": 30},
+                {"type": "createTask", "title": "Call {record}", "dueInDays": 1, "priority": "HIGH"},
+            ],
+        }))
+        .await;
+    let mut owners = Vec::new();
+    let mut leads = Vec::new();
+    for name in ["Ann", "Bea", "Cat", "Dee"] {
+        let lead = crm
+            .create("lead", json!({"firstName": name, "leadSource": "Web"}))
+            .await;
+        crm.automate().await;
+        let fields = crm.fields("lead", &lead).await;
+        assert!(!fields["respondBy"].is_null(), "{fields}");
+        assert_eq!(fields["responseOverdue"], false);
+        owners.push(fields["ownerId"].as_str().unwrap().to_string());
+        leads.push(lead);
+    }
+    assert_ne!(owners[0], owners[1]);
+    assert_eq!(owners[..2], owners[2..], "they take turns");
+    let other = crm
+        .create("lead", json!({"firstName": "Eve", "leadSource": "Fair"}))
+        .await;
+    let owned = crm
+        .create(
+            "lead",
+            json!({"firstName": "Fay", "leadSource": "Web", "ownerId": crm.member}),
+        )
+        .await;
+    crm.automate().await;
+    assert!(crm.fields("lead", &other).await["ownerId"].is_null());
+    assert_eq!(
+        crm.fields("lead", &owned).await["ownerId"],
+        json!(crm.member)
+    );
+
+    let runs = crm.runs(&rule).await;
+    assert_eq!(runs.len(), 5, "{runs:?}");
+    assert!(runs.iter().all(|r| r["state"] == "succeeded"), "{runs:?}");
+    assert_eq!(runs[4]["recordTitle"], "Ann");
+    let task = runs[4]["results"][1]["taskId"].as_str().unwrap();
+    let task = crm.fields("task", task).await;
+    assert_eq!(task["title"], "Call Ann");
+    assert_eq!(task["assigneeId"].as_str(), Some(owners[0].as_str()));
+    // The timeline says that a rule did it, and which.
+    let timeline = crm.timeline("lead", &leads[0]).await;
+    let made = timeline.iter().find(|i| i["kind"] == "TASK").unwrap();
+    assert_eq!(made["source"], "AUTOMATION", "{made}");
+    let change = timeline
+        .iter()
+        .find(|i| i["kind"] == "RECORD_UPDATED")
+        .unwrap();
+    assert_eq!(change["source"], "AUTOMATION");
+    assert_eq!(change["actor"]["name"], "Share web leads");
+    assert!(
+        change["properties"]["changes"].get("respond_by").is_none(),
+        "{change}"
+    );
+}
+
+#[tokio::test]
+async fn the_least_loaded_member_is_next() {
+    let crm = Crm::new().await;
+    let (_, second) = crm.second_member().await;
+    for _ in 0..2 {
+        crm.create("lead", json!({"firstName": "Old", "ownerId": crm.member}))
+            .await;
+    }
+    crm.rule(json!({
+        "name": "Even out", "object": "lead", "trigger": {"type": "created"},
+        "actions": [{"type": "assign", "members": [crm.member, second], "strategy": "leastLoaded"}],
+    }))
+    .await;
+    let mut owners = Vec::new();
+    for _ in 0..3 {
+        let lead = crm.create("lead", json!({"firstName": "New"})).await;
+        crm.automate().await;
+        owners.push(crm.fields("lead", &lead).await["ownerId"].clone());
+    }
+    assert_eq!(owners[..2], [json!(second), json!(second)]);
+}
+
+#[tokio::test]
+async fn late_leads_go_to_somebody_else() {
+    let crm = Crm::new().await;
+    let (_, second) = crm.second_member().await;
+    let members = json!([crm.member, second]);
+    crm.rule(json!({
+        "name": "First", "object": "lead", "trigger": {"type": "created"},
+        "actions": [{"type": "assign", "members": members, "strategy": "roundRobin", "respondWithinMinutes": 5}],
+    }))
+    .await;
+    let late = crm
+        .rule(json!({
+            "name": "Too late", "object": "lead", "trigger": {"type": "responseOverdue"},
+            "actions": [{"type": "assign", "members": members, "strategy": "roundRobin", "reassign": true, "respondWithinMinutes": 5}],
+        }))
+        .await;
+    let answered = crm.create("lead", json!({"firstName": "Quick"})).await;
+    let forgotten = crm.create("lead", json!({"firstName": "Slow"})).await;
+    crm.automate().await;
+    let before = crm.fields("lead", &forgotten).await["ownerId"].clone();
+    // An incoming call is not an answer; an outgoing one is.
+    for (lead, direction) in [(&answered, "outbound"), (&forgotten, "inbound")] {
+        crm.post(
+            "/rest/crm/activities",
+            json!({"kind": "CALL", "properties": {"direction": direction}, "targets": [{"object": "lead", "id": lead}]}),
+        )
+        .await
+        .ok();
+    }
+    assert!(!crm.fields("lead", &answered).await["firstResponseAt"].is_null());
+    crm.sql("UPDATE {s}.lead SET respond_by = now() - interval '1 minute'")
+        .await;
+    assert_eq!(
+        crm.fields("lead", &forgotten).await["responseOverdue"],
+        true
+    );
+    crm.automate().await;
+    let after = crm.fields("lead", &forgotten).await;
+    assert_ne!(after["ownerId"], before);
+    assert_eq!(after["responseMisses"], 1);
+    assert_eq!(after["responseOverdue"], false, "with a new deadline");
+    assert_eq!(crm.runs(&late).await.len(), 1);
+    // Moving it on is an answer too.
+    crm.patch(
+        &format!("/rest/crm/records/lead/{forgotten}"),
+        json!({"status": "CONTACTED"}),
+    )
+    .await
+    .ok();
+    assert!(!crm.fields("lead", &forgotten).await["firstResponseAt"].is_null());
+}
+
+#[tokio::test]
+async fn rules_react_to_changes_stages_and_activities_without_looping() {
+    let crm = Crm::new().await;
+    // Two rules that would answer each other for ever.
+    let ping = crm
+        .rule(json!({
+            "name": "Ping", "object": "company", "trigger": {"type": "updated", "fields": ["industry"]},
+            "actions": [{"type": "updateFields", "values": {"country": "IN"}}],
+        }))
+        .await;
+    let pong = crm
+        .rule(json!({
+            "name": "Pong", "object": "company", "trigger": {"type": "updated", "fields": ["country"]},
+            "actions": [{"type": "updateFields", "values": {"industry": "Tea"}}],
+        }))
+        .await;
+    let company = crm.create("company", json!({"name": "Acme"})).await;
+    crm.automate().await;
+    assert!(crm.runs(&ping).await.is_empty());
+    crm.patch(
+        &format!("/rest/crm/records/company/{company}"),
+        json!({"industry": "Coffee"}),
+    )
+    .await
+    .ok();
+    crm.automate().await;
+    assert_eq!(
+        (crm.runs(&ping).await.len(), crm.runs(&pong).await.len()),
+        (1, 1)
+    );
+    assert_eq!(crm.fields("company", &company).await["industry"], "Tea");
+
+    let (meeting, won) = (crm.stage("Meeting").await, crm.stage("Won").await);
+    let hook = crm.hook(&["opportunity.updated"]).await;
+    crm.rule(json!({
+        "name": "Follow up", "object": "opportunity", "trigger": {"type": "stageChanged", "stageId": meeting},
+        "actions": [{"type": "createTask", "title": "Prepare {record}"}],
+    }))
+    .await;
+    crm.rule(json!({
+        "name": "Signed", "object": "opportunity", "trigger": {"type": "activityLogged", "kinds": ["MEETING"]},
+        "actions": [{"type": "moveStage", "stageId": won}],
+    }))
+    .await;
+    let deal = crm.create("opportunity", json!({"name": "Deal"})).await;
+    crm.automate().await;
+    assert!(!kinds(&crm.timeline("opportunity", &deal).await).contains(&"TASK"));
+    crm.post(
+        &format!("/rest/crm/opportunities/{deal}/move"),
+        json!({"stageId": meeting}),
+    )
+    .await
+    .ok();
+    crm.automate().await;
+    assert!(kinds(&crm.timeline("opportunity", &deal).await).contains(&"TASK"));
+    crm.post(
+        "/rest/crm/activities",
+        json!({"kind": "MEETING", "targets": [{"object": "opportunity", "id": deal}]}),
+    )
+    .await
+    .ok();
+    let told = crm.deliveries(hook).await.len();
+    crm.automate().await;
+    assert_eq!(
+        crm.fields("opportunity", &deal).await["stageId"],
+        json!(won)
+    );
+    assert_eq!(
+        crm.deliveries(hook).await.len(),
+        told + 1,
+        "webhooks hear of what rules do"
+    );
+}
+
+#[tokio::test]
+async fn scheduled_rules_take_each_record_once() {
+    let crm = Crm::new().await;
+    let rule = crm
+        .rule(json!({
+            "name": "Stuck", "object": "opportunity",
+            "trigger": {"type": "schedule", "every": "day", "at": "09:00", "timeZone": "Asia/Kolkata"},
+            "filter": {"op": "and", "conditions": [{"field": "name", "operator": "contains", "value": "Stuck"}]},
+            "actions": [{"type": "createTask", "title": "Look at {record}"}],
+        }))
+        .await;
+    crm.create("opportunity", json!({"name": "Stuck deal"}))
+        .await;
+    crm.create("opportunity", json!({"name": "Fine deal"}))
+        .await;
+    crm.automate().await;
+    assert!(crm.runs(&rule).await.is_empty(), "not yet nine o'clock");
+    for _ in 0..2 {
+        crm.sql(&format!(
+            "UPDATE core.automation_rules SET next_run_at = now() WHERE id = '{rule}'"
+        ))
+        .await;
+        crm.automate().await;
+    }
+    let runs = crm.runs(&rule).await;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["recordTitle"], "Stuck deal");
+    let next = crm.get(&format!("/rest/crm/automations/{rule}")).await.ok();
+    assert!(
+        next["nextRunAt"].as_str().unwrap().contains("03:30:00"),
+        "nine in India: {next}"
+    );
+}
+
+#[tokio::test]
+async fn a_rule_that_cannot_work_is_refused_and_one_that_breaks_says_so() {
+    let crm = Crm::new().await;
+    let (member, second) = crm.second_member().await;
+    let good = json!({"name": "R", "object": "lead", "trigger": {"type": "created"},
+                      "actions": [{"type": "updateFields", "values": {"status": "CONTACTED"}}]});
+    for (key, value) in [
+        ("name", json!(" ")),
+        ("object", json!("task")),
+        ("object", json!("nothing")),
+        ("trigger", json!({"type": "stageChanged"})),
+        ("trigger", json!({"type": "schedule", "every": "hour"})),
+        ("trigger", json!({"type": "updated", "fields": ["nothing"]})),
+        ("filter", is("nothing", "x")),
+        ("actions", json!([])),
+        (
+            "actions",
+            json!([{"type": "updateFields", "values": {"status": "CONVERTED"}}]),
+        ),
+        (
+            "actions",
+            json!([{"type": "updateFields", "values": {"score": 100}}]),
+        ),
+        (
+            "actions",
+            json!([{"type": "assign", "members": [Uuid::new_v4()], "strategy": "roundRobin"}]),
+        ),
+        (
+            "actions",
+            json!([{"type": "moveStage", "stageId": Uuid::new_v4()}]),
+        ),
+        (
+            "actions",
+            json!([{"type": "sendWebhook", "webhookId": Uuid::new_v4()}]),
+        ),
+    ] {
+        let mut rule = good.clone();
+        rule[key] = value.clone();
+        let reply = crm.post("/rest/crm/automations", rule).await;
+        assert!(
+            reply.status.is_client_error(),
+            "{key} {value}: {}",
+            reply.text
+        );
+    }
+    crm.call(&member, "POST", "/rest/crm/automations", Some(good.clone()))
+        .await
+        .fails(StatusCode::FORBIDDEN);
+    crm.call(&member, "GET", "/rest/crm/automations", None)
+        .await
+        .fails(StatusCode::FORBIDDEN);
+
+    // A member who leaves is skipped; without any left the run fails.
+    let rule = crm
+        .rule(json!({"name": "Theirs", "object": "lead", "trigger": {"type": "created"},
+                     "actions": [{"type": "assign", "members": [second], "strategy": "roundRobin"}]}))
+        .await;
+    crm.sql(&format!(
+        "DELETE FROM core.workspace_members WHERE id = '{second}'"
+    ))
+    .await;
+    crm.create("lead", json!({"firstName": "Ann"})).await;
+    crm.automate().await;
+    let runs = crm.runs(&rule).await;
+    assert_eq!(runs[0]["state"], "failed", "{runs:?}");
+    assert!(runs[0]["lastError"].as_str().unwrap().contains("members"));
+    // Another workspace sees none of it.
+    let other = Crm::new().await;
+    other
+        .get(&format!("/rest/crm/automations/{rule}"))
+        .await
+        .fails(StatusCode::NOT_FOUND);
+    assert!(other.runs(&rule).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_rule_sends_the_record_to_the_webhook_it_names() {
+    let crm = Crm::new().await;
+    let named = crm.hook(&["note.created"]).await;
+    let everything = crm.hook(&["*"]).await;
+    crm.rule(json!({
+        "name": "Tell them", "object": "lead", "trigger": {"type": "created"},
+        "actions": [{"type": "sendWebhook", "webhookId": named}],
+    }))
+    .await;
+    let lead = crm.create("lead", json!({"firstName": "Ann"})).await;
+    crm.automate().await;
+    let pool = sqlx::PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    let job: Uuid = sqlx::query_scalar(
+        "SELECT id FROM core.jobs WHERE workspace_id = $1 AND kind = 'automation.webhook'",
+    )
+    .bind(crm.workspace)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    crm.graphql(
+        "mutation($id: UUID!) { runJob(id: $id) { state } }",
+        json!({"id": job}),
+    )
+    .await;
+    let sent = crm.deliveries(named).await;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].0, "automation.triggered");
+    assert_eq!(sent[0].1["record"]["firstName"], "Ann");
+    assert_eq!(sent[0].1["id"], json!(lead));
+    assert!(
+        crm.deliveries(everything).await.is_empty(),
+        "PyCustomerHub refuses events it does not know"
+    );
+}
+
+#[tokio::test]
+async fn scores_add_up_and_explain_themselves() {
+    let crm = Crm::new().await;
+    let india = crm
+        .create("lead", json!({"firstName": "Ann", "country": "India"}))
+        .await;
+    let other = crm
+        .create("lead", json!({"firstName": "Bea", "country": "Peru"}))
+        .await;
+    assert!(crm.fields("lead", &india).await["score"].is_null());
+    let rules = json!({"rules": [
+        {"name": "In India", "points": 60, "filter": {"field": "country", "operator": "contains", "value": "India"}},
+        {"name": "Spoke to us", "points": 70, "filter": {"field": "lastActivityAt", "operator": "inLastDays", "value": 7}},
+        {"name": "Peru", "points": -20, "filter": {"field": "country", "operator": "contains", "value": "Peru"}},
+    ]});
+    let saved = crm.put("/rest/crm/lead-scoring", rules).await.ok();
+    assert_eq!(saved["changed"], 2, "{saved}");
+    assert_eq!(crm.fields("lead", &india).await["score"], 60);
+    assert_eq!(
+        crm.fields("lead", &other).await["score"],
+        0,
+        "never below 0"
+    );
+    // A rule can wait for a score.
+    crm.rule(json!({
+        "name": "Hot", "object": "lead", "trigger": {"type": "updated", "fields": ["score"]},
+        "filter": {"field": "score", "operator": "gte", "value": 90},
+        "actions": [{"type": "updateFields", "values": {"status": "QUALIFIED"}}],
+    }))
+    .await;
+    crm.post(
+        "/rest/crm/activities",
+        json!({"kind": "CALL", "targets": [{"object": "lead", "id": india}]}),
+    )
+    .await
+    .ok();
+    crm.automate().await;
+    let fields = crm.fields("lead", &india).await;
+    assert_eq!(
+        (&fields["score"], &fields["status"]),
+        (&json!(100), &json!("QUALIFIED"))
+    );
+    let why = crm
+        .get(&format!("/rest/crm/leads/{india}/score"))
+        .await
+        .ok();
+    assert_eq!(
+        why["reasons"],
+        json!([{"name": "In India", "points": 60}, {"name": "Spoke to us", "points": 70}])
+    );
+    assert_eq!(
+        crm.titles(
+            "lead",
+            json!({"sort": [{"field": "score", "descending": true}]})
+        )
+        .await,
+        ["Ann", "Bea"]
+    );
+    crm.put(
+        "/rest/crm/lead-scoring",
+        json!({"rules": [{"name": "Loop", "points": 1, "filter": {"field": "score", "operator": "gte", "value": 1}}]}),
+    )
+    .await
+    .fails(StatusCode::BAD_REQUEST);
+    crm.put("/rest/crm/lead-scoring", json!({"rules": []}))
+        .await
+        .ok();
+    assert!(crm.fields("lead", &india).await["score"].is_null());
+}
+
+fn contact_form() -> Value {
+    json!({
+        "name": "Contact", "title": "Talk to us", "successMessage": "We will call you",
+        "fields": [{"key": "firstName", "label": "Name"}, {"key": "email", "label": "Email", "required": true},
+                   {"key": "description", "label": "Message"}],
+        "consentText": "Send me news by email", "consentPurposes": ["marketing_email"],
+        "privacyUrl": "https://acme.example/privacy", "leadSource": "Website",
+    })
+}
+
+/// Open a form as a visitor would, some seconds ago.
+async fn open_form(crm: &Crm, form: &str) -> String {
+    let page = crm
+        .public("GET", &format!("/public/forms/{form}"), None)
+        .await
+        .ok();
+    tokio::time::sleep(std::time::Duration::from_millis(3000)).await;
+    page["token"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn a_web_form_makes_a_lead_and_keeps_what_was_agreed() {
+    let crm = Crm::new().await;
+    let form = crm.post("/rest/crm/forms", contact_form()).await.ok()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let path = format!("/public/forms/{form}");
+    let hook = crm.hook(&["lead.created", "form.submitted"]).await;
+    let page = crm.public("GET", &path, None).await.ok();
+    assert_eq!(page["title"], "Talk to us");
+    assert!(page.get("leadSource").is_none(), "that is for us: {page}");
+    let address = email("visitor");
+    let answers = json!({"firstName": "Vi", "email": address, "description": "Call me", "status": "QUALIFIED", "ownerId": crm.member});
+    let send = |token: &str, consent: bool, extra: Value| {
+        let mut body = json!({"token": token, "answers": answers, "consent": consent,
+                              "pageUrl": "https://acme.example/contact?email=secret@x.example"});
+        for (key, value) in extra.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        body
+    };
+    crm.public(
+        "POST",
+        &path,
+        Some(send(page["token"].as_str().unwrap(), true, json!({}))),
+    )
+    .await
+    .fails(StatusCode::BAD_REQUEST);
+
+    let token = open_form(&crm, &form).await;
+    let sent = crm
+        .public("POST", &path, Some(send(&token, true, json!({}))))
+        .await
+        .ok();
+    assert_eq!(sent, json!({"message": "We will call you"}));
+    crm.public("POST", &path, Some(send(&token, true, json!({}))))
+        .await
+        .fails(StatusCode::CONFLICT);
+    let found = crm.post("/rest/crm/query/lead", json!({})).await.ok();
+    assert_eq!(found["total"], 1);
+    let lead = found["records"][0]["id"].as_str().unwrap().to_string();
+    let fields = crm.fields("lead", &lead).await;
+    assert_eq!(fields["leadSource"], "Website");
+    assert_eq!(fields["status"], "NEW");
+    assert!(fields["ownerId"].is_null());
+
+    // Somebody else's address changes nothing, and does not say it is known.
+    let second = open_form(&crm, &form).await;
+    let mut again = send(&second, false, json!({}));
+    again["answers"]["firstName"] = json!("Mallory");
+    assert_eq!(crm.public("POST", &path, Some(again)).await.ok(), sent);
+    assert_eq!(crm.fields("lead", &lead).await["firstName"], "Vi");
+    assert_eq!(
+        crm.post("/rest/crm/query/lead", json!({})).await.ok()["total"],
+        1
+    );
+    // A program fills in what people do not see.
+    crm.public("POST", &path, Some(send("x", true, json!({"fax": "1"}))))
+        .await
+        .ok();
+    let timeline = crm.timeline("lead", &lead).await;
+    assert_eq!(
+        kinds(&timeline).iter().filter(|k| **k == "EVENT").count(),
+        2
+    );
+    assert!(!json!(timeline).to_string().contains("secret@x.example"));
+
+    let consents = crm
+        .get(&format!("/rest/crm/consents/lead/{lead}"))
+        .await
+        .ok();
+    let given: Vec<bool> = consents["consents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["given"].as_bool().unwrap())
+        .collect();
+    assert_eq!(given, [false, true]);
+    assert_eq!(consents["consents"][1]["text"], "Send me news by email");
+    let told = crm.deliveries(hook).await;
+    assert_eq!(told.len(), 3, "{told:?}");
+    let form_event = told.iter().find(|t| t.0 == "form.submitted").unwrap();
+    assert_eq!(
+        form_event.1["consent"]["purposes"],
+        json!(["marketing_email"])
+    );
+    assert!(!form_event.1.to_string().contains(&address));
+
+    // Turned off, it is gone.
+    let mut off = contact_form();
+    off["enabled"] = json!(false);
+    crm.put(&format!("/rest/crm/forms/{form}"), off).await.ok();
+    crm.public("GET", &path, None)
+        .await
+        .fails(StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn calls_are_logged_on_whoever_has_the_number() {
+    let crm = Crm::new().await;
+    let made = crm
+        .post(
+            "/rest/crm/channels",
+            json!({"name": "Phone", "kind": "CALL", "createLeads": true,
+                   "mapping": {"externalId": "CallSid", "direction": "Direction", "from": "From", "to": "To",
+                               "status": "CallStatus", "duration": "CallDuration", "agentEmail": "agent"}}),
+        )
+        .await
+        .ok();
+    let id = made["channel"]["id"].as_str().unwrap().to_string();
+    let token = made["token"].as_str().unwrap().to_string();
+    let path = format!("/hooks/channels/{id}?token={token}");
+    let person = crm
+        .create(
+            "person",
+            json!({"firstName": "Pat", "phone": "098123 45678"}),
+        )
+        .await;
+    let ringing = json!({"CallSid": "CA1", "Direction": "outbound-dial", "From": "+14155550100", "To": "+919812345678", "CallStatus": "ringing"});
+    crm.public(
+        "POST",
+        &format!("/hooks/channels/{id}?token=wrong"),
+        Some(ringing.clone()),
+    )
+    .await
+    .fails(StatusCode::UNAUTHORIZED);
+    let mut done = ringing.clone();
+    done["CallStatus"] = json!("completed");
+    done["CallDuration"] = json!("42");
+    // The end of the call overtakes its start.
+    for report in [done, ringing] {
+        let reply = crm.public("POST", &path, Some(report)).await.ok();
+        assert_eq!(reply["matched"], 1, "{reply}");
+    }
+    let timeline = crm.timeline("person", &person).await;
+    let calls: Vec<&Value> = timeline.iter().filter(|i| i["kind"] == "CALL").collect();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["title"], "Outgoing call");
+    assert_eq!(calls[0]["properties"]["status"], "completed");
+    assert_eq!(calls[0]["properties"]["durationSeconds"], 42);
+
+    // An unknown caller becomes one lead, however often they call.
+    for sid in ["CA2", "CA3"] {
+        crm.public("POST", &path, Some(json!({"CallSid": sid, "Direction": "inbound", "From": "+442079460958", "To": "+14155550100"})))
+            .await
+            .ok();
+    }
+    let leads = crm.post("/rest/crm/query/lead", json!({})).await.ok();
+    assert_eq!(leads["total"], 1);
+    assert_eq!(leads["records"][0]["title"], "+442079460958");
+    // Somebody we called ourselves does not.
+    let unknown = crm
+        .public("POST", &path, Some(json!({"CallSid": "CA4", "Direction": "outbound-api", "From": "+14155550100", "To": "+33142685300"})))
+        .await
+        .ok();
+    assert_eq!(unknown, json!({"matched": 0, "leadCreated": null}));
+    crm.public("POST", &path, Some(json!({"Direction": "inbound"})))
+        .await
+        .fails(StatusCode::BAD_REQUEST);
+    let listed = crm.get("/rest/crm/channels").await.ok()["channels"][0].clone();
+    assert_eq!(
+        (&listed["received"], &listed["unmatched"]),
+        (&json!(6), &json!(1))
+    );
+    assert!(listed["lastError"].as_str().unwrap().contains("externalId"));
+    assert!(!listed.to_string().contains(&token));
+    let rotated = crm
+        .post(&format!("/rest/crm/channels/{id}/token"), json!({}))
+        .await
+        .ok();
+    assert_ne!(rotated["token"], json!(token));
+    crm.public("POST", &path, Some(json!({})))
+        .await
+        .fails(StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn restricted_and_erased_leads_are_left_alone() {
+    let crm = Crm::new().await;
+    crm.put(
+        "/rest/crm/lead-scoring",
+        json!({"rules": [{"name": "Named", "points": 50, "filter": {"field": "firstName", "operator": "isNotEmpty"}}]}),
+    )
+    .await
+    .ok();
+    let rule = crm
+        .rule(json!({
+            "name": "Touch", "object": "lead", "trigger": {"type": "updated", "fields": ["jobTitle"]},
+            "actions": [{"type": "updateFields", "values": {"status": "CONTACTED"}}],
+        }))
+        .await;
+    let address = email("subject");
+    let lead = crm
+        .create(
+            "lead",
+            json!({"firstName": "Sub", "email": address, "phone": "+44 20 7946 0123"}),
+        )
+        .await;
+    crm.automate().await;
+    let id: Uuid = lead.parse().unwrap();
+    assert_eq!(crm.fields("lead", &lead).await["score"], 50);
+    let scores = crm.db.dsr_lead_scores(crm.workspace, &[id]).await.unwrap();
+    assert_eq!(scores[0]["reasons"][0]["name"], "Named");
+
+    crm.db
+        .dsr_restrict(crm.workspace, &[id], &["all".into()], "req-1")
+        .await
+        .unwrap();
+    assert!(crm.fields("lead", &lead).await["score"].is_null());
+    crm.patch(
+        &format!("/rest/crm/records/lead/{lead}"),
+        json!({"jobTitle": "Head"}),
+    )
+    .await
+    .ok();
+    crm.automate().await;
+    let fields = crm.fields("lead", &lead).await;
+    assert!(fields["score"].is_null());
+    assert_eq!(fields["status"], "NEW");
+    assert!(crm.runs(&rule).await.is_empty());
+    // Correcting a person corrects the lead.
+    let fix = json!({"job_title": "Director"});
+    crm.db
+        .dsr_rectify(crm.workspace, &[], &[id], fix.as_object().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(crm.fields("lead", &lead).await["jobTitle"], "Director");
+    // Converting does not lift the restriction.
+    let converted = crm
+        .post(&format!("/rest/crm/leads/{lead}/convert"), json!({}))
+        .await
+        .ok();
+    let person: Uuid = converted["personId"].as_str().unwrap().parse().unwrap();
+    assert!(crm
+        .db
+        .restricted_person_ids(crm.workspace)
+        .await
+        .unwrap()
+        .contains(&person));
+
+    // A call that names them by number goes with them, wherever it is.
+    let channel = crm
+        .post(
+            "/rest/crm/channels",
+            json!({"name": "Phone", "kind": "CALL", "createLeads": true, "mapping": {"externalId": "id", "from": "from", "to": "to"}}),
+        )
+        .await
+        .ok();
+    let path = format!(
+        "/hooks/channels/{}?token={}",
+        channel["channel"]["id"].as_str().unwrap(),
+        channel["token"].as_str().unwrap()
+    );
+    let twin = crm
+        .create(
+            "person",
+            json!({"firstName": "Twin", "phone": "+442079460123"}),
+        )
+        .await;
+    let call = |id: &str| json!({"id": id, "from": "+442079460123", "to": "+14155550100"});
+    crm.public("POST", &path, Some(call("1"))).await.ok();
+    assert!(kinds(&crm.timeline("person", &twin).await).contains(&"CALL"));
+    crm.db
+        .dsr_erase(crm.workspace, &[person], &[("email", &address)], "req-2")
+        .await
+        .unwrap();
+    crm.get(&format!("/rest/crm/records/lead/{lead}"))
+        .await
+        .fails(StatusCode::NOT_FOUND);
+    assert!(!kinds(&crm.timeline("person", &twin).await).contains(&"CALL"));
+    // Calling again does not bring them back.
+    crm.delete(&format!("/rest/crm/records/person/{twin}?permanent=true"))
+        .await;
+    let reply = crm.public("POST", &path, Some(call("2"))).await.ok();
+    assert!(reply["leadCreated"].is_null(), "{reply}");
+}
+
+#[tokio::test]
+async fn a_restored_backup_does_not_bring_leads_back() {
+    let crm = Crm::new().await;
+    let address = email("gone");
+    crm.db
+        .dsr_erase(crm.workspace, &[], &[("email", &address)], "req")
+        .await
+        .unwrap();
+    crm.sql(&format!(
+        "INSERT INTO {{s}}.lead (primary_email, created_by, updated_by) VALUES ('{address}', '{{}}', '{{}}')"
+    ))
+    .await;
+    crm.db.replay_erasures(&[]).await.unwrap();
+    assert_eq!(
+        crm.post("/rest/crm/query/lead", json!({})).await.ok()["total"],
+        0
+    );
+}
+
+#[tokio::test]
+async fn release_0_4_workspaces_gain_scores_forms_and_deadlines() {
+    let crm = Crm::new().await;
+    crm.create("lead", json!({"firstName": "Old"})).await;
+    crm.sql(&format!(
+        "DROP TRIGGER \"crm$automation\" ON {{s}}.\"crm$activity_target\";
+         DROP TRIGGER \"crm$first_response\" ON {{s}}.\"crm$activity_target\";
+         DROP TRIGGER \"crm$first_response\" ON {{s}}.lead;
+         DROP TABLE {{s}}.\"crm$form_submission\";
+         DROP INDEX {{s}}.\"crm$person_phone_idx\"; DROP INDEX {{s}}.\"crm$lead_phone_idx\"; DROP INDEX {{s}}.\"crm$lead_owner_idx\";
+         ALTER TABLE {{s}}.lead DROP COLUMN score, DROP COLUMN score_reasons, DROP COLUMN assigned_at, DROP COLUMN respond_by,
+             DROP COLUMN first_response_at, DROP COLUMN response_missed_at, DROP COLUMN response_misses;
+         DELETE FROM core.workspace_migrations WHERE version = 12 AND workspace_id = '{}'",
+        crm.workspace
+    ))
+    .await;
+    crm.db.migrate_workspaces().await.unwrap();
+    crm.db.migrate_workspaces().await.unwrap();
+    crm.put(
+        "/rest/crm/lead-scoring",
+        json!({"rules": [{"name": "Any", "points": 5, "filter": {"field": "firstName", "operator": "isNotEmpty"}}]}),
+    )
+    .await
+    .ok();
+    let leads = crm
+        .post("/rest/crm/query/lead", json!({"columns": ["score"]}))
+        .await
+        .ok();
+    assert_eq!(leads["records"][0]["score"], 5, "{leads}");
+    crm.post("/rest/crm/forms", contact_form()).await.ok();
+}
+
+// ----- the assistant --------------------------------------------------------------
+
+/// A stand-in for a provider: gives `reply` and keeps what it was asked.
+async fn provider(reply: Value) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    let server = Router::new().fallback(move |body: axum::body::Bytes| {
+        seen.lock()
+            .unwrap()
+            .push(serde_json::from_slice(&body).unwrap());
+        let reply = reply.clone();
+        async move { axum::Json(reply) }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+    (address, asked)
+}
+
+impl Crm {
+    fn assisted_by(&mut self, provider: AiProvider, base_url: String) {
+        let mut config = (*self.state.config).clone();
+        config.ai = Some(AiConfig {
+            provider,
+            api_key: Some("key".into()),
+            model: "test-model".into(),
+            base_url,
+        });
+        self.state.config = std::sync::Arc::new(config);
+        self.app = app(self.state.clone());
+    }
+}
+
+#[tokio::test]
+async fn the_assistant_sees_no_contact_details_and_nobody_restricted() {
+    let mut crm = Crm::new().await;
+    let address = email("subject");
+    let lead = crm
+        .create(
+            "lead",
+            json!({"firstName": "Ann", "email": address, "phone": "+442079460777", "ownerId": crm.member,
+                   "description": format!("Write to {address} or call 020 7946 0777")}),
+        )
+        .await;
+    let path = format!("/rest/crm/assist/record/lead/{lead}");
+    assert!(crm.get("/rest/crm/config").await.ok()["assist"].is_null());
+    crm.post(&path, json!({}))
+        .await
+        .fails(StatusCode::NOT_FOUND);
+
+    let answer =
+        json!({"summary": "Ann asked for a call.", "nextStep": "Call Ann.", "suggestions": []});
+    let (url, asked) = provider(json!({
+        "stop_reason": "end_turn",
+        "content": [{"type": "thinking", "thinking": ""}, {"type": "text", "text": answer.to_string()}],
+    }))
+    .await;
+    crm.assisted_by(AiProvider::Anthropic, url);
+    let reply = crm.post(&path, json!({})).await.ok();
+    assert_eq!(reply["nextStep"], "Call Ann.");
+    let sent = asked.lock().unwrap()[0].to_string();
+    assert!(sent.contains("Ann") && sent.contains("[email]"), "{sent}");
+    for secret in [address.as_str(), "7946", "owner-"] {
+        assert!(!sent.contains(secret), "{secret} was sent: {sent}");
+    }
+    let config = crm.get("/rest/crm/config").await.ok();
+    assert_eq!(config["assist"]["host"], "127.0.0.1");
+
+    // A deal of a restricted person is as closed as the person.
+    let person = crm.create("person", json!({"firstName": "Bea"})).await;
+    let deal = crm
+        .create(
+            "opportunity",
+            json!({"name": "Deal", "pointOfContactId": person}),
+        )
+        .await;
+    crm.db
+        .dsr_restrict(
+            crm.workspace,
+            &[person.parse().unwrap(), lead.parse().unwrap()],
+            &["all".into()],
+            "req",
+        )
+        .await
+        .unwrap();
+    for (object, id) in [("lead", &lead), ("person", &person), ("opportunity", &deal)] {
+        crm.post(&format!("/rest/crm/assist/record/{object}/{id}"), json!({}))
+            .await
+            .fails(StatusCode::CONFLICT);
+    }
+    assert_eq!(asked.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn the_assistant_drafts_only_filters_that_work() {
+    let mut crm = Crm::new().await;
+    crm.create("lead", json!({"firstName": "Ann", "country": "India"}))
+        .await;
+    crm.create("lead", json!({"firstName": "Bea", "country": "Peru"}))
+        .await;
+    let choice = |answer: Value| json!({"choices": [{"message": {"content": answer.to_string()}}]});
+    let (url, asked) = provider(choice(json!({"op": "and", "unclear": "", "conditions": [
+        {"field": "country", "operator": "contains", "values": ["India"]},
+        {"field": "createdAt", "operator": "inLastDays", "values": ["30"]},
+        {"field": "status", "operator": "in", "values": ["NEW"]}]})))
+    .await;
+    crm.assisted_by(AiProvider::OpenAiCompatible, url);
+    let drafted = crm
+        .post(
+            "/rest/crm/assist/filter/lead",
+            json!({"text": "new leads from India this month"}),
+        )
+        .await
+        .ok();
+    assert_eq!(drafted["total"], 1);
+    assert_eq!(
+        crm.titles("lead", json!({"filter": drafted["filter"]}))
+            .await,
+        ["Ann"]
+    );
+    assert!(!asked.lock().unwrap()[0].to_string().contains("Peru"));
+    for conditions in [
+        json!([]),
+        json!([{"field": "nothing", "operator": "eq", "values": ["1"]}]),
+        json!([{"field": "country", "operator": "drop", "values": ["1"]}]),
+    ] {
+        let (url, _) = provider(choice(
+            json!({"op": "and", "unclear": "no such field", "conditions": conditions}),
+        ))
+        .await;
+        crm.assisted_by(AiProvider::OpenAiCompatible, url);
+        let message = crm
+            .post("/rest/crm/assist/filter/lead", json!({"text": "x"}))
+            .await
+            .fails(StatusCode::BAD_REQUEST);
+        assert!(message.contains("no such field"), "{message}");
+    }
+    let (url, _) = provider(json!({"error": {"type": "overloaded"}})).await;
+    crm.assisted_by(AiProvider::Anthropic, url);
+    crm.post("/rest/crm/assist/filter/lead", json!({"text": "x"}))
+        .await
+        .fails(StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn voxora_calls_are_contact_only_if_real_and_answered() {
+    let crm = Crm::new().await;
+    let key = crm.api_key().await;
+    let send = |row: Value| {
+        let (crm, key) = (&crm, key.clone());
+        async move {
+            crm.call(&key, "POST", "/rest/crm/ingest/voxora/calls", Some(row))
+                .await
+        }
+    };
+    let address = email("called");
+    let lead = crm
+        .create("lead", json!({"firstName": "Ada", "email": address}))
+        .await;
+    // As Voxora-Studio's `write_call_activity` builds it, plus the record.
+    let call = |id: &str, status: &str, disposition: &str, simulated: bool| {
+        json!({"callId": id, "leadId": lead, "status": status, "disposition": disposition,
+               "startedAt": "2026-12-01T10:00:00.123456+00:00", "endedAt": "2026-12-01T10:01:35+00:00",
+               "durationMs": 95000, "direction": "outbound", "campaignId": "camp-1", "simulated": simulated,
+               "transcript": "my secret"})
+    };
+    let calls = || async {
+        let items = crm.timeline("lead", &lead).await;
+        items
+            .into_iter()
+            .filter(|i| i["kind"] == "CALL")
+            .collect::<Vec<_>>()
+    };
+    let contacted = || async { !crm.fields("lead", &lead).await["firstResponseAt"].is_null() };
+
+    // A practice call never happened.
+    let reply = send(call("c0", "completed", "answered", true)).await.ok();
+    assert_eq!(
+        reply,
+        json!({"applied": 0, "updated": 0, "unmatched": 0, "ignored": 1})
+    );
+    assert!(calls().await.is_empty());
+
+    // Nobody picked up: on the timeline, but the lead still waits.
+    let mut unanswered = call("c1", "no_answer", "no_answer", false);
+    unanswered["durationMs"] = json!(0);
+    assert_eq!(send(unanswered).await.ok()["applied"], 1);
+    assert_eq!(calls().await.len(), 1);
+    assert!(!contacted().await);
+
+    let answered = call("c2", "completed", "answered", false);
+    assert_eq!(send(answered.clone()).await.ok()["applied"], 1);
+    assert_eq!(send(json!([answered])).await.ok()["updated"], 1);
+    assert!(contacted().await);
+    let found = calls().await;
+    assert_eq!(found.len(), 2);
+    let last = found
+        .iter()
+        .find(|c| c["properties"]["callId"] == "c2")
+        .unwrap();
+    assert_eq!(last["source"], "VOXORA");
+    assert_eq!(last["properties"]["durationSeconds"], 95);
+    assert!(!last.to_string().contains("secret"));
+
+    for wrong in [
+        json!({"callId": "c3", "status": "completed"}),
+        json!({"callId": "c3", "status": "completed", "leadId": lead, "personId": lead}),
+        json!({"callId": "c3", "status": "completed", "leadId": lead, "startedAt": "noon"}),
+        json!({"callId": "", "status": "completed", "leadId": lead}),
+    ] {
+        send(wrong).await.fails(StatusCode::BAD_REQUEST);
+    }
+
+    // After conversion the lead's id still finds them; after erasure nothing does.
+    let converted = crm
+        .post(&format!("/rest/crm/leads/{lead}/convert"), json!({}))
+        .await
+        .ok();
+    let person = converted["personId"].as_str().unwrap().to_string();
+    let later = call("c4", "completed", "escalated", false);
+    assert_eq!(send(later).await.ok()["applied"], 1);
+    let on_person = crm.timeline("person", &person).await;
+    assert!(on_person.iter().any(|i| i["properties"]["callId"] == "c4"));
+    crm.db
+        .dsr_erase(
+            crm.workspace,
+            &[person.parse().unwrap()],
+            &[("email", &address)],
+            "req-v",
+        )
+        .await
+        .unwrap();
+    let reply = send(json!({"callId": "c5", "personId": person, "status": "completed"}))
+        .await
+        .ok();
+    assert_eq!(reply["unmatched"], 1);
+    let left: i64 = sqlx::query_scalar(&format!(
+        "SELECT count(*) FROM {}.\"crm$activity\" WHERE source = 'VOXORA'",
+        Db::workspace_schema_name(crm.workspace)
+    ))
+    .fetch_one(&crm.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(left, 0);
 }

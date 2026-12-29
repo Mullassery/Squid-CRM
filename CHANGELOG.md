@@ -21,10 +21,31 @@ on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   with duplicate merging, and a page for audiences.
 - `/rest/crm` (`docs/crm-api.md`), also in `/openapi.json`.
 - Webhook events `lead.*` and `activity.*`, sent only to hooks that name them.
+- Automation rules on record events and schedules: set fields, assign, create a
+  task, move a stage, send to a webhook. With run history, retries and limits
+  against loops.
+- Lead assignment in turn or by load, with a deadline for the first answer.
+- Lead scores from rules, with their reasons on the lead.
+- Web forms (`/f/{id}`) that create leads and keep the consent wording.
+- Calls from Voxora-Studio on the timeline of a person or lead
+  (`/rest/crm/ingest/voxora/calls`).
+- Calls and messages reported by any other phone or messaging provider.
+- Optional AI summaries and filters from plain words (`SQUID_CRM_AI_*`). Off by
+  default; nothing is sent about restricted people.
+- The web client can be installed on phones and desktops.
+- Retention targets `stale_leads` and `reported_calls_and_messages`.
+- Webhook events `form.submitted` and `automation.triggered`, sent only to hooks
+  that are named.
 - Dark theme, a phone layout, and browser tests (`npm run test:e2e`).
 
 - Invitations: an administrator makes a one-time link (7 days) for an address and
   a role. Members can be removed, which signs them out at once.
+
+### Fixed
+
+- Data-subject requests skipped leads in part: restrictions, objections and
+  corrections did not reach them, a restriction was lost on conversion and on
+  merging, and a restored backup could bring an erased lead back.
 
 ### Security
 
@@ -45,6 +66,8 @@ on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- YAML files are read and written by a maintained library. Configuration exports
+  and schedules from earlier releases keep their meaning.
 - `createApiKey` with an unknown `roleId` fails; it used to create a key with the
   caller's own role.
 - `/rest/opportunities`, its CSV import and GraphQL ask for the fields a stage

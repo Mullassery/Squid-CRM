@@ -23,9 +23,8 @@ Out of scope (excluded by licence or deferred):
 - Enterprise-gated features: SSO/SAML/OIDC provisioning, billing, admin panel
   (`/* @license Enterprise` files, D-006).
 - OAuth, Google/Microsoft strategies, captcha, 2FA, app tokens.
-- Workflows, logic functions, route triggers, apps/extension platform, AI
-  providers.
-- Email, calendar, connected accounts, dashboards, timeline activities.
+- Logic functions, route triggers, apps/extension platform.
+- Connected mailboxes and calendars.
 - S3-compatible storage against a live provider (local PostgreSQL fallback only;
   `http.request` SSRF allowlisting is partial).
 
@@ -118,3 +117,17 @@ Before any production claim, the following must be run and results recorded:
 - `cargo audit` + `cargo deny` added to CI.
 - Security test results recorded in `docs/decision-log.md` checkpoint.
 - Legal review of AGPL derivative-work status completed (D-001, outside IP counsel).
+
+## 8. New ways in and out
+
+| Threat | Controls | Left over |
+| --- | --- | --- |
+| A form is flooded with false leads | One-time signed token, minimum time, hidden field, 60 answers a minute per form | No CAPTCHA, and the limit is per form, so a flood can block real visitors: limit by address at the proxy |
+| A form is used to find out who is a lead | Same reply for known and unknown addresses; answers never change an existing lead | The reply for an erased person differs |
+| Somebody fills in another person's details | The answer is kept as a form answer, not as proof of identity | Confirm the address before marketing (PyOutreach) |
+| Text in a form steers the AI | The model has no tools and its answer is shown as text; its filter is checked against the field list | A summary can be misleading: it is marked as AI |
+| A channel token leaks | 32 random bytes, stored hashed, replaceable; it can only add calls and messages | A token in an address ends up in logs: prefer the header |
+| A recording link points to a harmful page | Only `https` links are shown, opened without access to the CRM | |
+| Rules run away | A rule ignores its own changes, chains end after five rules, four attempts | A badly written rule can still change many records |
+| Rules reach records their author may not see | Only roles with `WORKFLOWS` write rules; every member already sees all records | Revisit with record-level permissions |
+| Personal data goes to an AI provider | Off by default; the host is shown before asking; email addresses, phone numbers, links, colleagues and linked people are left out; restricted people are refused; request text is not logged | Names and free text are sent |

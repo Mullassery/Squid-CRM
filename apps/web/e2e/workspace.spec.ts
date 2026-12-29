@@ -169,15 +169,17 @@ test("someone is invited, joins with the link and is removed", async ({ page, br
   await guest.context().close();
 });
 
-const PAGES = ["/dashboard", "/objects/people", "/objects/leads", "/objects/notes", "/pipelines", "/forecast", "/activities", "/tasks", "/calendar", "/communications", "/audiences", "/reports", "/data-quality", "/files", "/search?q=ann", "/settings", "/settings/members", "/settings/pipelines", "/settings/metadata"];
+const PAGES = ["/dashboard", "/objects/people", "/objects/leads", "/objects/notes", "/pipelines", "/forecast", "/activities", "/tasks", "/calendar", "/communications", "/audiences", "/reports", "/data-quality", "/files", "/search?q=ann", "/settings", "/settings/members", "/settings/pipelines", "/settings/automations", "/settings/lead-scoring", "/settings/forms", "/settings/channels", "/settings/metadata"];
 
 for (const [name, width] of [["phone", 375], ["tablet", 820], ["desktop", 1440]] as const) {
-  test(`every page fits a ${name}`, async ({ page, api }) => {
-    test.setTimeout(90_000);
+  // Two halves, which run side by side.
+  for (const half of [0, 1]) test(`every page fits a ${name}, part ${half + 1}`, async ({ page, api }) => {
+    test.setTimeout(240_000);
     const person = await api.create("person", { firstName: "Ann", lastName: "Example", email: "ann@example.com" });
     const deal = await api.create("opportunity", { name: "A deal with a rather long name", amount: { amountMicros: 1_234_567_000_000, currencyCode: "EUR" } });
     await page.setViewportSize({ width, height: 800 });
-    for (const path of [...PAGES, `/objects/people/${person.id}`, `/objects/opportunities/${deal.id}`]) {
+    const paths = [...PAGES, `/objects/people/${person.id}`, `/objects/opportunities/${deal.id}`];
+    for (const path of paths.filter((_, i) => i % 2 === half)) {
       await page.goto(path);
       await page.waitForLoadState("networkidle");
       await expect(page.getByRole("heading").first(), path).toBeVisible();

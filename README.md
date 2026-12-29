@@ -121,6 +121,10 @@ cd apps/web && npm run check
 | --- | --- |
 | **Auth** | Signup/signin/signout, Argon2id, HS256 access + login JWTs, opaque rotating refresh tokens, hashed session cookies, bearer auth, API-key lifecycle |
 | **Sales** | Leads with conversion, configurable pipelines with a drag-and-drop board, stage history, weighted forecast, reports |
+| **Lead handling** | Web forms with consent wording, rule-based scores with reasons, assignment in turn or by load, a deadline for the first answer |
+| **Automation** | Rules on new and changed records, stage moves, activities and schedules; run history, retries and loop limits |
+| **Calls and messages** | Calls from [Voxora-Studio](https://github.com/Mullassery/Voxora-Studio) and messages from PyOutreach, by person or lead; any other provider by webhook, matched by number |
+| **AI assistance** | Optional: record summaries and filters from plain words, by the provider or local model you configure. Off by default |
 | **Engagement** | Timeline on every record, tasks, calendar, logged calls, meetings and emails, PyOutreach messages with opens and clicks |
 | **Data quality** | Checks, duplicate detection and merging, CSV import with a dry run |
 | **Web client** | Home with movable widgets, global search, list views with nested filters, record pages, light and dark theme, phone layout, plus settings for members, roles, API keys, webhooks, data model, views and jobs |
@@ -137,7 +141,8 @@ cd apps/web && npm run check
 | **Jobs** | Durable `core.jobs` queue with admin enqueue/run, maintenance, webhook replay and `http.request` primitives |
 | **Ops** | `/healthz`, structured tracing, Dockerfile, Compose stack, Rust and frontend CI |
 
-The API is documented in [`docs/api.md`](./docs/api.md). The web app is documented
+[`docs/crm-benchmark.md`](./docs/crm-benchmark.md) compares these features with a
+commercial CRM. The API is documented in [`docs/api.md`](./docs/api.md). The web app is documented
 in [`docs/frontend.md`](./docs/frontend.md).
 
 ## Web client
@@ -154,7 +159,8 @@ framework dependency. The main surfaces are:
 | Standard records | `/objects/{leads,people,companies,opportunities,tasks,notes,taskTargets,noteTargets}` |
 | Custom records | `/custom/[object]` |
 | Files | `/files` |
-| Settings | `/settings`, members, roles, API keys, webhooks, data model, views, custom objects, jobs, GraphQL console and profile |
+| Settings | `/settings`, members, roles, API keys, webhooks, pipelines, automations, lead scoring, web forms, calls and messages, data model, views, custom objects, jobs, GraphQL console and profile |
+| Public web forms | `/f/[id]` |
 
 The browser talks to the Next.js server, which proxies `/api/*` to the Rust API
 and keeps the HttpOnly `squid-crm-session` cookie same-origin. See
@@ -216,7 +222,7 @@ and the ADRs in [`docs/adr/`](./docs/adr).
 
 See [`docs/api.md`](./docs/api.md) for request/response shapes and the full
 operation list, and [`docs/crm-api.md`](./docs/crm-api.md) for the lists, timelines,
-pipelines, leads and reports under `/rest/crm`.
+pipelines, leads, rules, forms and reports under `/rest/crm`.
 
 ## Audiences
 
@@ -249,15 +255,17 @@ Squid-CRM carries out its part of GDPR data-subject requests sent by [PyDSR](htt
 
 | Request | What Squid-CRM does |
 |---|---|
-| `access`, `portability` | Returns the subject's data as JSON: the person, leads, their timeline, notes and tasks about them, opportunities where they are the point of contact, and restrictions. |
-| `rectification` | Sets `name_first`, `name_last`, `primary_email`, `job_title` or `avatar_url`. Any other key fails without changing anything. |
+| `access`, `portability` | Returns the subject's data as JSON: the person, leads, web form answers with the consent wording, their timeline, notes and tasks about them, opportunities where they are the point of contact, and restrictions. |
+| `rectification` | Sets `name_first`, `name_last`, `primary_email`, `job_title` or `avatar_url`, on people and leads as far as they have the field. Any other key fails without changing anything. |
 | `erasure` | Hard-deletes the subject's data in one transaction. Covers the person, notes and tasks about only them, links from notes and tasks about others, the point-of-contact reference, webhook deliveries, cached idempotent responses and audience export snapshots that mention them. Then records hashes of their emails and phone numbers in `core.erased_subjects`. |
-| `restriction`, `objection` | Records an Art. 18 restriction (`all`) or an Art. 21 objection (`direct_marketing` by default) in `core.processing_restrictions`. Audience exports leave these people out (see [Audiences](#audiences)). |
+| `restriction`, `objection` | Records an Art. 18 restriction (`all`) or an Art. 21 objection (`direct_marketing` by default) in `core.processing_restrictions`, for people and leads. They are left out of audience exports, lead scores, automation rules and AI summaries. Converting or merging keeps the restriction. |
+| `automated_decision_review` | Returns the scores of the subject's leads and the rules behind them. |
 
 After an erasure, creating or updating a person with an erased email or phone fails with 409 in REST (CONFLICT in GraphQL). This applies to imports too, so an import or sync cannot bring the person back.
 
 Some data is outside the endpoint's reach:
 
+- **Recordings:** a call recording is with the phone provider. Squid-CRM deletes only the link.
 - **Uploaded files:** files such as avatars in object storage are not removed.
 - **Backups:** they expire under their own retention settings.
 
@@ -281,9 +289,12 @@ pyprivacycore retention-plan privacy/retention-targets.yaml --retention retentio
 | `webhook_deliveries` | Delivery log rows with their request bodies, by `created_at`. Pending deliveries are kept |
 | `deleted_people` | People and leads soft-deleted before the cutoff, by `deleted_at`. Hard-deleted with the notes and tasks only about them, as erasure does, but no hashes are kept |
 
+| `stale_leads` | Leads never converted, with nothing changed or logged since the cutoff |
+| `reported_calls_and_messages` | Calls and messages reported by a provider, by when they took place |
+
 - **Gaps.** A `REVIEW` item (no matching rule) changes nothing.
 - **Evidence.** Each applied item is logged in `core.retention_runs` with target, action, rule, cutoff and row count.
-- **Live records.** Records that are not soft-deleted are not touched. Run the command from cron or from `squid-crm-server schedule` (below).
+- **Live records.** Of the records that are not soft-deleted, only stale leads and reported calls and messages are touched, and only with a rule for them. Run the command from cron or from `squid-crm-server schedule` (below).
 
 ## Operations: backups, config, checks and the scheduler
 
@@ -331,16 +342,21 @@ check`; its exit code is the outcome). See
 | Tenant isolation, roles and permissions | **Well** | Each right of a role, API keys, webhooks, invitations and crossing workspaces, over REST and GraphQL on real PostgreSQL | No outside security review or fuzzing |
 | Sign-in, tokens, API keys | **Well** | Rotation, revocation and foreign origins on real PostgreSQL | OAuth and 2FA do not exist yet |
 | Leads, deals, pipelines, timeline, reports, duplicates, CSV | **Well** | REST and GraphQL on real PostgreSQL; the main flows in a real browser | Large data sets: there is no load test |
+| Automation rules, lead scores, response deadlines | **Well** | Every trigger, assignment, loops, failures and restricted people on real PostgreSQL; a rule built in a real browser | Several servers sharing the queue; large backlogs |
+| Web forms | **Well** | Consent, repeat sending, bots, restricted and erased people; filled in in a real browser | Determined spammers: there is no CAPTCHA |
+| Calls from Voxora-Studio | **Partly** | Its call format on real PostgreSQL; once by hand with Voxora-Studio's own server, without a real carrier | Real calls. Voxora-Studio 0.7.0 and older write a note instead |
+| Calls and messages from other providers | **Partly** | Reports in Twilio's format, posted by the tests | A real provider account |
+| AI summaries and filters | **Partly** | A local stand-in for the provider: what is sent, what is withheld, refusals and errors | A real model, and how good its answers are |
 | Custom objects, fields, views, search | **Well** | Created, used and deleted through the API on real PostgreSQL | No known gap |
 | Webhooks | **Well** | Signing, retries and repeat delivery against a local receiver | No known gap |
 | Data-subject requests, retention, restore after erasure | **Well** | Real PostgreSQL | With a running PyDSR; restoring a full backup |
-| Web client | **Partly** | 21 browser tests in Chromium, with a phone-size layout check | Safari and Firefox |
+| Web client | **Partly** | 28 browser tests in Chromium, with a phone-size layout check | Safari and Firefox |
 | Backups and the scheduler | **Partly** | Unit tests: encryption, pruning and due times | Making and restoring a backup of a real database |
 | File storage on S3 | **Partly** | A local stand-in for S3 | Real S3 or another provider |
 | Python client and dlt/Airflow helpers | **Partly** | 16 tests with a local stand-in for the server | Against a running Squid-CRM |
 | Invitation emails | **No** | No test | Squid-CRM sends no email: you pass the link on yourself |
 
-Last checked: 2026-12-23.
+Last checked: 2026-12-28.
 
 ## Security
 
@@ -369,7 +385,7 @@ open:
 
 - [ ] Metadata-generated GraphQL types/routes for custom objects
 - [ ] Remaining REST/GraphQL routes and relation-filter/order coverage
-- [ ] Workflow engine, cron scheduling and distributed job workers
+- [ ] Approvals, allowed stage transitions and record-level permissions
 - [ ] OAuth, 2FA, app tokens and shared rate limiting
 - [ ] Live-provider verification for S3 storage
 - [ ] Mailbox and calendar connections
