@@ -24,6 +24,23 @@ pub struct Config {
     pub s3: Option<S3Config>,
     pub http_job_allow_private: bool,
     pub http_job_allowed_hosts: Vec<String>,
+    /// Language model for summaries and filters. None: nothing is sent anywhere.
+    pub ai: Option<AiConfig>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AiProvider {
+    Anthropic,
+    /// Any server with `/chat/completions`, including one on your own machine.
+    OpenAiCompatible,
+}
+
+#[derive(Clone)]
+pub struct AiConfig {
+    pub provider: AiProvider,
+    pub api_key: Option<String>,
+    pub model: String,
+    pub base_url: String,
 }
 
 #[derive(Clone)]
@@ -76,8 +93,49 @@ impl Config {
                         .collect()
                 })
                 .unwrap_or_default(),
+            ai: ai_from(|name| env::var(name).ok())?,
         })
     }
+}
+
+fn ai_from(get: impl Fn(&str) -> Option<String>) -> Result<Option<AiConfig>, String> {
+    let get = |name: &str| {
+        get(name)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let Some(provider) = get("SQUID_CRM_AI_PROVIDER") else {
+        return Ok(None);
+    };
+    let api_key = get("SQUID_CRM_AI_API_KEY");
+    let model = get("SQUID_CRM_AI_MODEL");
+    let base_url = get("SQUID_CRM_AI_BASE_URL");
+    let config = match provider.as_str() {
+        "anthropic" => AiConfig {
+            provider: AiProvider::Anthropic,
+            api_key: Some(api_key.ok_or("SQUID_CRM_AI_API_KEY must be set for anthropic")?),
+            model: model.unwrap_or_else(|| "claude-opus-5-6".into()),
+            base_url: base_url.unwrap_or_else(|| "https://api.anthropic.com".into()),
+        },
+        "openai-compatible" => AiConfig {
+            provider: AiProvider::OpenAiCompatible,
+            api_key,
+            model: model.ok_or("SQUID_CRM_AI_MODEL must be set for openai-compatible")?,
+            base_url: base_url.ok_or("SQUID_CRM_AI_BASE_URL must be set for openai-compatible")?,
+        },
+        other => {
+            return Err(format!(
+                "SQUID_CRM_AI_PROVIDER must be anthropic or openai-compatible, not {other}"
+            ))
+        }
+    };
+    if !config.base_url.starts_with("https://") && !config.base_url.starts_with("http://") {
+        return Err("SQUID_CRM_AI_BASE_URL must be an http(s) address".into());
+    }
+    Ok(Some(AiConfig {
+        base_url: config.base_url.trim_end_matches('/').to_string(),
+        ..config
+    }))
 }
 
 fn parse_env<T: std::str::FromStr>(key: &str, default: T) -> T {
@@ -119,7 +177,31 @@ fn s3_from_env() -> Result<Option<S3Config>, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::env_renamed;
+    use super::{ai_from, env_renamed, AiProvider};
+
+    #[test]
+    fn the_assistant_is_off_until_it_is_fully_set_up() {
+        let with = |pairs: &'static [(&str, &str)]| {
+            ai_from(|name| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.to_string())
+            })
+        };
+        assert!(with(&[("SQUID_CRM_AI_API_KEY", "k")]).unwrap().is_none());
+        assert!(with(&[("SQUID_CRM_AI_PROVIDER", "anthropic")]).is_err());
+        assert!(with(&[("SQUID_CRM_AI_PROVIDER", "other")]).is_err());
+        let local = with(&[
+            ("SQUID_CRM_AI_PROVIDER", "openai-compatible"),
+            ("SQUID_CRM_AI_MODEL", "m"),
+            ("SQUID_CRM_AI_BASE_URL", "http://localhost:11434/v1/"),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(local.provider, AiProvider::OpenAiCompatible);
+        assert_eq!(local.base_url, "http://localhost:11434/v1");
+    }
 
     #[test]
     fn renamed_variables_fall_back_to_the_old_name() {

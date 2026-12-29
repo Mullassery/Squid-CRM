@@ -1074,7 +1074,7 @@ async fn run_kind(ctx: &OpsContext, job: &Job) -> anyhow::Result<Value> {
                 .truncate(true)
                 .mode(0o600)
                 .open(&out)?;
-            f.write_all(serde_yaml::to_string(&doc)?.as_bytes())?;
+            f.write_all(serde_saphyr::to_string(&doc)?.as_bytes())?;
             Ok(json!({"file": out}))
         }
         "privacy-check" => {
@@ -1195,7 +1195,24 @@ fn positional(args: &[String], with_values: &[&str]) -> Option<String> {
 }
 
 fn read_yaml(path: &str) -> anyhow::Result<Value> {
-    Ok(serde_yaml::from_str(&std::fs::read_to_string(path)?)?)
+    parse_yaml(&std::fs::read_to_string(path)?)
+}
+
+/// Reads plain values the way earlier releases wrote them. By default the
+/// parser follows YAML 1.1, where an exported label `no` or `1_000` would come
+/// back as `false` or 1000.
+fn parse_yaml(text: &str) -> anyhow::Result<Value> {
+    let options = serde_saphyr::options! {
+        budget: serde_saphyr::budget! { max_depth: 128 },
+        strict_booleans: true,
+        allow_numeric_underscores: false,
+        leading_zero_numbers_as_strings: true,
+        lowercase_radix_prefixes_only: true,
+        ignore_binary_tag_for_string: true,
+        merge_keys: serde_saphyr::options::MergeKeyPolicy::AsOrdinary,
+        duplicate_keys: serde_saphyr::options::DuplicateKeyPolicy::PassThrough,
+    };
+    Ok(serde_saphyr::from_str_with_options(text, options)?)
 }
 
 fn print(v: &Value) -> anyhow::Result<()> {
@@ -1246,7 +1263,7 @@ pub async fn run(
         }
         "config-export" => {
             let workspace = value(args, "--workspace").map(str::parse).transpose()?;
-            let text = serde_yaml::to_string(&config_export(pool, workspace).await?)?;
+            let text = serde_saphyr::to_string(&config_export(pool, workspace).await?)?;
             match value(args, "--out") {
                 Some(path) => {
                     let mut f = std::fs::OpenOptions::new()
@@ -1326,6 +1343,81 @@ mod tests {
         let mut out = Vec::new();
         decrypt_stream(&mut &sealed[..], &mut out, &KEY).unwrap();
         out
+    }
+
+    #[test]
+    fn yaml_from_earlier_releases_keeps_its_values() {
+        // Written without quotes by releases up to 0.4.
+        for text in [
+            "yes",
+            "no",
+            "on",
+            "off",
+            "y",
+            "N",
+            "1_000",
+            "010",
+            "0X1F",
+            "02:30",
+            "2026-12-29",
+        ] {
+            let read = parse_yaml(&format!("labels:\n- label: {text}\n")).unwrap();
+            assert_eq!(read, json!({"labels": [{"label": text}]}));
+        }
+        let read = parse_yaml("a: true\nb: 5\nc: 1.5\nd: null\ne: '5'\nf: |\n  x\n  y\n").unwrap();
+        assert_eq!(
+            read,
+            json!({"a": true, "b": 5, "c": 1.5, "d": null, "e": "5", "f": "x\ny\n"})
+        );
+    }
+
+    #[test]
+    fn yaml_we_write_reads_back_the_same() {
+        for text in [
+            "",
+            "no",
+            "true",
+            "null",
+            "~",
+            "010",
+            "1e3",
+            "1_000",
+            "02:30",
+            " a ",
+            "a: b",
+            "a #b",
+            "- a",
+            "*a",
+            "!a",
+            "'a'",
+            "a\nb\n",
+            "\n",
+            "tab\ta",
+            "é 漢 🎉",
+            "a\u{2028}b",
+            "<<",
+            "---",
+        ] {
+            let doc =
+                json!({"k": text, "l": [text, {"n": text}], "o": {}, "p": [], "q": null, "r": -1});
+            assert_eq!(
+                parse_yaml(&serde_saphyr::to_string(&doc).unwrap()).unwrap(),
+                doc
+            );
+        }
+        let long = json!({ "k": "long words ".repeat(60) });
+        assert_eq!(
+            parse_yaml(&serde_saphyr::to_string(&long).unwrap()).unwrap(),
+            long
+        );
+    }
+
+    #[test]
+    fn the_example_schedule_loads() {
+        let text = include_str!("../../../deploy/squid-crm-schedule.example.yaml");
+        assert!(!load_schedule(&parse_yaml(text).unwrap())
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

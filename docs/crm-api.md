@@ -13,7 +13,7 @@ singular name of a custom object. Keys are camelCase. Errors use the envelope in
 
 | Route | |
 | --- | --- |
-| `GET config` | `{leads, memberId, can}`: what the caller may do |
+| `GET config` | `{leads, memberId, assist, can}`: what the caller may do, and which AI provider is set up |
 | `GET fields/{object}` | Every field with its kind, options and whether it can be edited. Drives lists, filters, forms and CSV |
 | `POST records/{object}` | Create from `{key: value}` |
 | `GET, PATCH records/{object}/{id}` | Read (with labels of related records), update |
@@ -104,6 +104,111 @@ and creates what is not given, in one transaction. Notes, tasks and the timeline
 carry over. A converted lead is read-only (409). Workspaces that already had a
 custom object called `lead` keep it, and `config.leads` is `false` there.
 
+## Automation
+
+For roles with the permission flag `WORKFLOWS`.
+
+| Route | |
+| --- | --- |
+| `GET, POST automations`, `GET, PUT, DELETE automations/{id}` | Rules, in the order they run |
+| `POST automations/order` | `{ids}` |
+| `GET automations/runs` | `ruleId`, `state` (`pending`, `running`, `succeeded`, `failed`), `limit` |
+
+```json
+{
+  "name": "Share web leads", "object": "lead",
+  "trigger": {"type": "created"},
+  "filter": {"field": "leadSource", "operator": "contains", "value": "Web"},
+  "actions": [
+    {"type": "assign", "members": ["<member id>"], "strategy": "roundRobin", "respondWithinMinutes": 30},
+    {"type": "createTask", "title": "Call {record}", "dueInDays": 1}
+  ],
+  "enabled": true, "stopAfter": false
+}
+```
+
+| Trigger | |
+| --- | --- |
+| `created` | |
+| `updated` | `fields`; empty means any |
+| `stageChanged` | Opportunities; `stageId` |
+| `activityLogged` | `kinds` |
+| `responseOverdue` | Leads nobody answered in time |
+| `schedule` | `every` (`hour`, `day`), `at`, `timeZone`, `repeatAfterDays` |
+
+| Action | |
+| --- | --- |
+| `updateFields` | `values` |
+| `assign` | `members`, `strategy` (`roundRobin`, `leastLoaded`), `reassign`, `respondWithinMinutes` (leads) |
+| `createTask` | `title`, `body`, `dueInDays`, `priority`, `assigneeId` |
+| `moveStage` | `stageId` |
+| `sendWebhook` | `webhookId`. Sends `automation.triggered` with the record |
+
+Rules start within seconds of the change. A failed action is tried again, up to
+four times. A rule does not react to its own changes, and a chain of rules ends
+after five. Restricted people and leads are skipped.
+
+## Lead scores
+
+`GET, PUT lead-scoring` with `{rules: [{name, points, filter}]}` (flag
+`WORKFLOWS`). A lead's score is the sum of the rules it matches, from 0 to 100,
+and is brought up to date with each change and every hour. `GET leads/{id}/score`
+gives the reasons.
+
+## Web forms
+
+`GET, POST forms` and `PUT, DELETE forms/{id}` (flag `WORKFLOWS`). Visitors use
+`/f/{id}` in the web client, or your own page through two public routes:
+
+| Route | |
+| --- | --- |
+| `GET /public/forms/{id}` | Title, fields, consent text, and a `token` for one submission, valid from 2 seconds to 12 hours |
+| `POST /public/forms/{id}` | `{token, answers, consent, pageUrl}`. The reply is the same whether or not the person was known |
+
+An answer with a known email address is added to that lead without changing it.
+Consent to marketing cannot be made a condition. `GET consents/{object}/{id}`
+lists what a lead or person agreed to, with the wording. This is evidence, not
+a decision whether somebody may be contacted.
+
+## Calls from Voxora-Studio
+
+`POST ingest/voxora/calls`, with an API key whose role may update records. One
+call, an array, or `{"records": [...]}`:
+
+```json
+{"callId": "call_1", "personId": "<id>", "status": "completed", "disposition": "answered",
+ "startedAt": "2026-12-28T10:00:00+00:00", "endedAt": "2026-12-28T10:01:35+00:00",
+ "durationMs": 95000, "direction": "outbound", "campaignId": "cmp_1", "simulated": false}
+```
+
+Give `personId` or `leadId`. The reply counts `applied`, `updated` (sent before),
+`unmatched` (no such record; nothing is kept) and `ignored` (practice calls). A
+call that was not answered is on the timeline but does not meet a lead's
+deadline. Other keys, such as a transcript, are not stored.
+
+## Calls and messages from other providers
+
+`GET, POST channels`, `PUT, DELETE channels/{id}` and `POST channels/{id}/token`
+(flag `API_KEYS_AND_WEBHOOKS`). `mapping` says where the provider's report has
+each value: `externalId`, `from`, `to`, `direction`, `startedAt`, `duration`,
+`status`, `body`, `agentEmail`, `recordingUrl`.
+
+The provider posts JSON or form data to `/hooks/channels/{id}` with the token in
+`X-Squid-Token`, as the password of basic authentication, or in `?token=`.
+Reports with the same `externalId` update one entry.
+
+## Assistance
+
+Only if the server has an AI provider (`SQUID_CRM_AI_*` in `.env.example`).
+
+| Route | |
+| --- | --- |
+| `POST assist/record/{object}/{id}` | `{summary, nextStep, suggestions}`. 409 for restricted people |
+| `POST assist/filter/{object}` | `{text}` gives `{filter, total, unclear}` |
+
+Nothing is stored or changed. What is sent is listed in
+[`threat-model.md`](./threat-model.md#8-new-ways-in-and-out).
+
 ## Insight
 
 | Route | |
@@ -124,6 +229,23 @@ Figures are counted from the records on each request.
 ## Webhooks
 
 `lead.created`, `lead.updated`, `lead.deleted`, `activity.created`,
-`activity.updated` and `activity.deleted` go only to webhooks that name them. A
-webhook on `*` keeps receiving exactly the events it did before, because
+`activity.updated`, `activity.deleted`, `form.submitted` and
+`automation.triggered` go only to webhooks that name them, or that a rule names.
+A webhook on `*` keeps receiving exactly the events it did before, because
 consumers such as PyCustomerHub reject types they do not know.
+
+## Members and invitations
+
+For administrators:
+
+| Call | What it does |
+| --- | --- |
+| `GET /rest/crm/invitations` | Open invitations |
+| `POST /rest/crm/invitations` `{email, roleId}` | Invites, and returns `link` once. Inviting the same address again replaces the link |
+| `DELETE /rest/crm/invitations/{id}` | Withdraws one |
+| `DELETE /rest/crm/members/{id}` | Removes a member and signs them out |
+
+Without a session: `POST /auth/invitations/lookup` `{token}` says what an
+invitation is for, and `POST /auth/invitations/accept` `{token, password}` joins.
+An address that already has an account gives its current password. An account
+belongs to one workspace at a time.

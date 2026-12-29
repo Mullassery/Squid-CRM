@@ -2,7 +2,7 @@
 
 import { useState, type FormEvent } from "react";
 import Link from "next/link";
-import { createLinked, crm, formatWhen, localInput, recordHref, relativeTime, type RecordRef, type TimelineItem } from "@/lib/crm";
+import { createLinked, crm, formatDuration, formatWhen, localInput, recordHref, relativeTime, type RecordRef, type TimelineItem } from "@/lib/crm";
 import { formatApiError } from "@/lib/api";
 import type { JsonObject } from "@/lib/types";
 import { humanize } from "@/lib/format";
@@ -38,7 +38,8 @@ const FILTERS: [string, string][] = [
   ["EVENT", "External events"],
 ];
 const EDITABLE = ["CALL", "MEETING", "EMAIL", "MESSAGE"];
-const SOURCES: Record<string, string> = { APP: "Squid-CRM", API: "API", SYSTEM: "System", PYOUTREACH: "PyOutreach" };
+const SOURCES: Record<string, string> = { APP: "Squid-CRM", API: "API", SYSTEM: "System", PYOUTREACH: "PyOutreach", VOXORA: "Voxora-Studio", AUTOMATION: "Automation", FORM: "Web form" };
+const sourceName = (source: string) => SOURCES[source] ?? (source.startsWith("CHANNEL:") ? "Phone or messaging provider" : source);
 
 function plain(value: unknown): string {
   if (value === null || value === undefined || value === "") return "empty";
@@ -96,6 +97,14 @@ export function TimelineEntry({ item, subject, onChanged }: { item: TimelineItem
             {p.dueAt ? <span className="muted">Due {formatWhen(p.dueAt)}</span> : null}
           </div>
         ) : null}
+        {item.source.startsWith("CHANNEL:") || item.source === "VOXORA" ? (
+          <div className="inline-actions small">
+            {p.status ? <Badge>{humanize(String(p.status))}</Badge> : null}
+            {p.durationSeconds ? <span className="muted">{formatDuration(Number(p.durationSeconds))}</span> : null}
+            <span className="muted">{[p.from, p.to].filter(Boolean).map(String).join(" → ")}</span>
+            {/^https:\/\//i.test(String(p.recordingUrl ?? "")) ? <a className="text-link" href={String(p.recordingUrl)} target="_blank" rel="noreferrer noopener">Recording</a> : null}
+          </div>
+        ) : null}
         {p.changes ? <Changes changes={p.changes as Record<string, { from?: unknown; to?: unknown }>} /> : null}
         {events.length ? (
           <div className="inline-actions small" aria-label="Delivery">
@@ -105,7 +114,7 @@ export function TimelineEntry({ item, subject, onChanged }: { item: TimelineItem
         {item.body ? <p className="timeline-body">{long && !open ? `${item.body.slice(0, 280)}…` : item.body}</p> : null}
         {long ? <button type="button" className="text-link small" onClick={() => setOpen(!open)}>{open ? "Show less" : "Show more"}</button> : null}
         <div className="timeline-foot">
-          <span>{item.actor?.name || (item.actor?.type === "USER" ? "Former member" : "System")} · {SOURCES[item.source] ?? item.source} · {formatWhen(item.occurredAt)}{item.endsAt ? `–${new Date(item.endsAt).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}` : ""}</span>
+          <span>{item.actor?.name || (item.actor?.type === "USER" ? "Former member" : "System")} · {sourceName(item.source)} · {formatWhen(item.occurredAt)}{item.endsAt ? `–${new Date(item.endsAt).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}` : ""}</span>
           {others.length ? <span>{others.map((t) => <Link key={t.id} className="relation-pill" href={recordHref(t.object, t.id)}>{t.title}</Link>)}</span> : null}
           {onChanged && EDITABLE.includes(item.kind) && item.source === "APP" ? (
             <span className="inline-actions">

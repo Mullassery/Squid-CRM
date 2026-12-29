@@ -136,3 +136,10 @@ export function shortId(value: string | null | undefined): string {
   if (!value) return "—";
   return value.length > 10 ? `${value.slice(0, 8)}…` : value;
 }
+
+/** A copy of an object without some of its keys. */
+export function omit<T extends object, K extends keyof T>(value: T, ...keys: K[]): Omit<T, K> {
+  const copy = { ...value };
+  for (const key of keys) delete copy[key];
+  return copy;
+}

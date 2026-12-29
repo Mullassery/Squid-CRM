@@ -11,24 +11,34 @@ required fields; board, stage history and weighted forecast; timelines; tasks
 and calendar; list views with nested filters; import and export; reports; data
 quality and merging; PyOutreach messages on contacts.
 
+## Done: automation and lead handling
+
+Rules on record events and schedules with run history, retries and loop limits;
+assignment in turn or by load with response deadlines; web forms with consent
+wording and spam protection; lead scores with visible reasons; calls and messages
+reported by a provider; optional summaries and filters through a provider the
+deployment chooses; an installable web client. What this needs in PyCustomerHub,
+PyReverseETL, PyOutreach and Voxora-Studio is in [`downstream-plan.md`](./downstream-plan.md),
+and how it compares in [`crm-benchmark.md`](./crm-benchmark.md).
+
 ## Next
 
 | Phase | What | Notes |
 | --- | --- | --- |
-| 1. Automation | Workflow rules on record events and schedules: update a field, create a task, assign an owner, call a webhook. Run history, retries and limits against loops | Builds on the `core.jobs` queue |
-| 2. Process | Approvals; allowed stage transitions, and checks beyond required fields; lead assignment rules (round robin, territory) with response deadlines | Assignment needs phase 1 |
-| 3. Capture | Web forms with consent text and spam protection; lead scoring with visible reasons | Forms ask the consent authority, they do not become one |
+| 1. Downstream | Leads, scores and form consent in PyCustomerHub, PyReverseETL, PyOutreach and Voxora-Studio | [`downstream-plan.md`](./downstream-plan.md) |
+| 2. Administration | Record-level and field-level permissions with teams, audit log, several workspaces per user, page layouts | Invitations are done |
+| 3. Process | Approvals; allowed stage transitions, and checks beyond required fields; territories | |
 | 4. Mail and calendar | Connected mailboxes and calendars (OAuth), sending from a record, meeting sync, templates | Today mail and meetings are logged by hand or arrive from PyOutreach |
 | 5. Selling | Products, price books, quotes, sales orders; quotas and forecast categories | Invoicing and payment stay with accounting systems |
-| 6. Administration | Invitations, several workspaces per user, field-level and record-level permissions, audit log, page layouts | Invitations come first |
-| 7. Service | Cases with queues and response targets | |
-| 8. Assistance and mobile | Summaries, drafting and search in natural language through a provider the deployment chooses; installable mobile client | Off unless configured |
+| 6. Service | Cases with queues and response targets | |
+| 7. Assistance and mobile | Drafting text; use without a connection | Off unless configured |
 
 ## Stays elsewhere
 
 | Area | Where |
 | --- | --- |
 | Journeys, cadences and campaign sending | PyOutreach. Squid-CRM rules act on CRM records only |
+| Making calls, call campaigns and voice agents | Voxora-Studio; Squid-CRM shows the calls |
 | Identity resolution, unified profiles and audience activation | PyCustomerHub, delivered by PyReverseETL |
 | Consent decisions | The consent authority; Squid-CRM shows the state it is told |
 | Influencer discovery and outreach | PyInfluencerIntel |

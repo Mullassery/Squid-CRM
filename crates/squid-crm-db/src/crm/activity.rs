@@ -126,8 +126,10 @@ impl Db {
         };
         let creator = "CASE WHEN t.created_by->>'source' = 'MANUAL'
                  THEN jsonb_build_object('type', 'USER', 'name', t.created_by->>'name')
+                 WHEN t.created_by->>'source' = 'WORKFLOW'
+                 THEN jsonb_build_object('type', 'AUTOMATION', 'name', t.created_by->>'name')
                  ELSE jsonb_build_object('type', 'API_KEY', 'name', COALESCE(t.created_by->>'name', 'API')) END";
-        let source = "CASE WHEN t.created_by->>'source' = 'MANUAL' THEN 'APP' ELSE 'API' END";
+        let source = "CASE t.created_by->>'source' WHEN 'MANUAL' THEN 'APP' WHEN 'WORKFLOW' THEN 'AUTOMATION' ELSE 'API' END";
         let sql = format!(
             "WITH items AS (
                 SELECT a.id, a.occurred_at AS at, a.kind, jsonb_build_object(

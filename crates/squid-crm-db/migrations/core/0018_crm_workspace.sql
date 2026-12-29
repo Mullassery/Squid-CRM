@@ -51,7 +51,8 @@ $fn$;
 
 CREATE OR REPLACE FUNCTION core.actor_source(actor jsonb) RETURNS text
 LANGUAGE sql IMMUTABLE AS $fn$
-    SELECT CASE actor->>'type' WHEN 'USER' THEN 'APP' WHEN 'API_KEY' THEN 'API' ELSE 'SYSTEM' END
+    SELECT CASE actor->>'type' WHEN 'USER' THEN 'APP' WHEN 'API_KEY' THEN 'API'
+                              WHEN 'AUTOMATION' THEN 'AUTOMATION' ELSE 'SYSTEM' END
 $fn$;
 
 -- Removes a deleted record from timelines and associations. Events that were
@@ -92,6 +93,7 @@ DECLARE
     v_to_kind text;
     v_id     uuid;
     v_key    text;
+    v_changed text[] := '{}';
     i        integer;
 BEGIN
     IF TG_OP = 'DELETE' THEN
@@ -127,7 +129,9 @@ BEGIN
             SELECT k FROM jsonb_object_keys(v_new) AS k
              WHERE k <> ALL (ARRAY['id','created_at','updated_at','deleted_at','created_by','updated_by',
                                    'search_vector','position','stage_entered_at','closed_at','converted_at',
-                                   'converted_person_id','converted_company_id','converted_opportunity_id'])
+                                   'converted_person_id','converted_company_id','converted_opportunity_id',
+                                   'score','score_reasons','assigned_at','respond_by','first_response_at',
+                                   'response_missed_at','response_misses'])
                AND NOT (TG_TABLE_NAME = 'opportunity'
                         AND k = ANY (ARRAY['stage','pipeline_id','pipeline_stage_id']))
              ORDER BY k
@@ -141,6 +145,21 @@ BEGIN
         IF v_diff <> '{}'::jsonb THEN
             v_kinds := array_append(v_kinds, 'RECORD_UPDATED');
             v_props := array_append(v_props, jsonb_build_object('changes', v_diff));
+        END IF;
+
+        -- Rules may also wait for what the timeline leaves out, like a score.
+        SELECT COALESCE(array_agg(k ORDER BY k), '{}') INTO v_changed
+          FROM jsonb_object_keys(v_new) AS k
+         WHERE k <> ALL (ARRAY['created_at','updated_at','created_by','updated_by','search_vector',
+                               'position','stage_entered_at'])
+           AND v_new->k IS DISTINCT FROM v_old->k;
+    END IF;
+
+    IF NEW.deleted_at IS NULL THEN
+        IF TG_OP = 'INSERT' THEN
+            PERFORM core.emit_automation(TG_TABLE_SCHEMA, TG_TABLE_NAME, NEW.id, 'created', '{}');
+        ELSIF OLD.deleted_at IS NULL AND v_changed <> '{}' THEN
+            PERFORM core.emit_automation(TG_TABLE_SCHEMA, TG_TABLE_NAME, NEW.id, 'updated', v_changed);
         END IF;
     END IF;
 
@@ -299,6 +318,15 @@ DECLARE
     v_actor jsonb := core.current_actor();
     v_stamp jsonb;
 BEGIN
+    IF v_actor->>'type' = 'AUTOMATION' THEN
+        v_stamp := jsonb_build_object('source', 'WORKFLOW', 'workspaceMemberId', NULL,
+                                      'name', v_actor->>'name', 'context', '{}'::jsonb);
+        IF TG_OP = 'INSERT' THEN
+            NEW.created_by := v_stamp;
+        END IF;
+        NEW.updated_by := v_stamp;
+        RETURN NEW;
+    END IF;
     IF v_actor->>'type' <> 'USER' THEN
         RETURN NEW;
     END IF;

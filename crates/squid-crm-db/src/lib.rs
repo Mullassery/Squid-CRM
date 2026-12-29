@@ -37,6 +37,7 @@ use uuid::Uuid;
 pub mod actor;
 pub mod crm;
 pub mod dsr;
+pub mod members;
 pub mod retention;
 pub use dsr::{DsrSubject, ErasedSubject};
 
@@ -76,6 +77,36 @@ const MEMBER_PERMISSION_FLAG_KEYS: &[&str] = &[
     "PROFILE_INFORMATION",
 ];
 
+/// Hold a stage set through the API's `stage` to the fields the pipeline asks
+/// for there, like a move on the board.
+async fn check_stage_fields(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    schema: &str,
+    deal: Uuid,
+    from: Option<Uuid>,
+) -> anyhow::Result<()> {
+    let stage: Option<Uuid> = sqlx::query_scalar(&format!(
+        "SELECT pipeline_stage_id FROM {schema}.opportunity WHERE id = $1"
+    ))
+    .bind(deal)
+    .fetch_one(&mut **tx)
+    .await?;
+    match stage {
+        Some(stage) => crm::pipeline::check_required(tx, schema, deal, from, stage, None).await,
+        None => Ok(()),
+    }
+}
+
+/// The built-in role that authorization falls back on for a role's label.
+fn legacy_role(label: &str) -> Role {
+    match label {
+        "Owner" => Role::Owner,
+        "Admin" => Role::Admin,
+        _ => Role::Member,
+    }
+}
+
+const CORE_INVITATIONS_SQL: &str = include_str!("../migrations/core/0019_invitations.sql");
 const CORE_SCHEMA_SQL: &str = include_str!("../migrations/core/0001_core.sql");
 const WORKSPACE_PERSON_SQL: &str = include_str!("../migrations/workspace/0001_person.sql");
 const WORKSPACE_PERSON_CONTRACT_SQL: &str =
@@ -109,11 +140,18 @@ const CORE_JOBS_SQL: &str = include_str!("../migrations/core/0014_jobs.sql");
 const CORE_AUDIENCES_SQL: &str = include_str!("../migrations/core/0015_audiences.sql");
 const CORE_DSR_SQL: &str = include_str!("../migrations/core/0016_dsr.sql");
 const CORE_RETENTION_SQL: &str = include_str!("../migrations/core/0017_retention.sql");
+const CORE_AUTOMATION_SQL: &str = include_str!("../migrations/core/0020_automation.sql");
 const CORE_CRM_SQL: &str = include_str!("../migrations/core/0018_crm_workspace.sql");
 const WORKSPACE_CRM_SQL: &str = include_str!("../migrations/workspace/0009_crm_workspace.sql");
 /// Version recorded in `core.workspace_migrations` for `WORKSPACE_CRM_SQL`.
 const WORKSPACE_CRM_VERSION: i32 = 9;
 const WORKSPACE_LEAD_SQL: &str = include_str!("../migrations/workspace/0010_lead.sql");
+const WORKSPACE_AUTOMATION_SQL: &str = include_str!("../migrations/workspace/0011_automation.sql");
+const WORKSPACE_QUALIFICATION_SQL: &str =
+    include_str!("../migrations/workspace/0012_lead_qualification.sql");
+/// Version recorded for `WORKSPACE_AUTOMATION_SQL` and
+/// `WORKSPACE_QUALIFICATION_SQL`; the newest workspace migration.
+const WORKSPACE_AUTOMATION_VERSION: i32 = 12;
 
 #[derive(Debug, Clone)]
 pub struct WebhookDeliveryRecord {
@@ -482,6 +520,10 @@ fn row_to_api_key(row: &sqlx::postgres::PgRow) -> ApiKey {
     }
 }
 
+/// Advisory lock key held exclusively while core migrations run, and shared
+/// while a workspace schema that refers to core functions is created.
+pub const MIGRATION_LOCK: i64 = 0x5351_4944_4d49_4700;
+
 impl Db {
     pub async fn connect(database_url: &str, max_connections: u32) -> anyhow::Result<Self> {
         let pool = PgPoolOptions::new()
@@ -500,7 +542,6 @@ impl Db {
     pub async fn migrate(&self) -> anyhow::Result<()> {
         // Serialise DDL across processes/tests: concurrent `CREATE SCHEMA IF
         // NOT EXISTS` can still race in PostgreSQL.
-        const MIGRATION_LOCK: i64 = 0x5351_4944_4d49_4700;
         let mut conn = self.pool.acquire().await?;
 
         sqlx::query("SELECT pg_advisory_lock($1)")
@@ -527,7 +568,10 @@ impl Db {
             CORE_AUDIENCES_SQL,
             CORE_DSR_SQL,
             CORE_RETENTION_SQL,
+            // Before the CRM functions, which call into it.
+            CORE_AUTOMATION_SQL,
             CORE_CRM_SQL,
+            CORE_INVITATIONS_SQL,
         ] {
             result = sqlx::raw_sql(ddl).execute(&mut *conn).await.map(|_| ());
             if result.is_err() {
@@ -556,7 +600,7 @@ impl Db {
                                  WHERE m.workspace_id = w.id AND m.version = $1)
               ORDER BY w.created_at",
         )
-        .bind(WORKSPACE_CRM_VERSION)
+        .bind(WORKSPACE_AUTOMATION_VERSION)
         .fetch_all(&self.pool)
         .await?;
         for workspace_id in &pending {
@@ -566,9 +610,16 @@ impl Db {
         Ok(pending.len())
     }
 
-    /// Apply the CRM workspace migration unless it is already recorded.
+    /// Apply the CRM workspace migrations that are not recorded yet.
     async fn apply_workspace_crm(&self, workspace_id: Uuid, schema: &str) -> anyhow::Result<()> {
         let mut tx = self.pool.begin().await?;
+        // Core migrations replace the functions these triggers refer to, and
+        // lock them in a different order: wait for a running migration, and
+        // hold off the next one. Workspaces do not block each other.
+        sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
+            .bind(MIGRATION_LOCK)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
             .bind(schema)
             .execute(&mut *tx)
@@ -596,6 +647,31 @@ impl Db {
             .await?;
             if !taken {
                 let sql = WORKSPACE_LEAD_SQL.replace("{{schema}}", schema);
+                (&mut *tx).execute(sql.as_str()).await?;
+            }
+        }
+        let claimed = sqlx::query(
+            "INSERT INTO core.workspace_migrations (workspace_id, version) VALUES ($1, $2)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(workspace_id)
+        .bind(WORKSPACE_AUTOMATION_VERSION)
+        .execute(&mut *tx)
+        .await?;
+        if claimed.rows_affected() == 1 {
+            let sql = WORKSPACE_AUTOMATION_SQL.replace("{{schema}}", schema);
+            (&mut *tx).execute(sql.as_str()).await?;
+            // Only the built-in table has these; a custom object may share its name.
+            let built_in: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = $1 AND table_name = 'lead'
+                      AND column_name = 'converted_opportunity_id')",
+            )
+            .bind(schema)
+            .fetch_one(&mut *tx)
+            .await?;
+            if built_in {
+                let sql = WORKSPACE_QUALIFICATION_SQL.replace("{{schema}}", schema);
                 (&mut *tx).execute(sql.as_str()).await?;
             }
         }
@@ -3072,38 +3148,68 @@ impl Db {
 
     pub async fn delete_role(&self, workspace_id: Uuid, id: Uuid) -> anyhow::Result<bool> {
         self.ensure_roles(workspace_id).await?;
-        let result = sqlx::query(
-            "DELETE FROM core.roles
-             WHERE workspace_id = $1 AND id = $2 AND is_editable = true",
+        let mut tx = self.pool.begin().await?;
+        // Locks out anyone being given the role meanwhile.
+        let role: Option<bool> = sqlx::query_scalar(
+            "SELECT is_editable FROM core.roles WHERE workspace_id = $1 AND id = $2 FOR UPDATE",
         )
         .bind(workspace_id)
         .bind(id)
-        .execute(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
-        Ok(result.rows_affected() > 0)
+        if role != Some(true) {
+            return Ok(false);
+        }
+        // Holders would fall back to Member, which may allow more.
+        let in_use: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM core.workspace_members WHERE role_id = $1)
+                 OR EXISTS (SELECT 1 FROM core.api_keys WHERE role_id = $1 AND revoked_at IS NULL)
+                 OR EXISTS (SELECT 1 FROM core.workspace_invitations
+                             WHERE role_id = $1 AND accepted_at IS NULL AND expires_at > now())",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if in_use {
+            return Err(crm::CrmError::Conflict(
+                "Members, API keys or invitations still have this role; give them another first"
+                    .into(),
+            )
+            .into());
+        }
+        sqlx::query("DELETE FROM core.roles WHERE id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
+    /// Give a member another role. `by_owner` says whether an owner asks: only
+    /// owners change owners, and a workspace always keeps one.
     pub async fn update_workspace_member_role(
         &self,
         workspace_id: Uuid,
         member_id: Uuid,
         role_id: Uuid,
+        by_owner: bool,
     ) -> anyhow::Result<bool> {
         self.ensure_roles(workspace_id).await?;
-        let label: Option<String> =
-            sqlx::query_scalar("SELECT label FROM core.roles WHERE workspace_id = $1 AND id = $2")
-                .bind(workspace_id)
-                .bind(role_id)
-                .fetch_optional(&self.pool)
-                .await?;
+        let mut tx = self.pool.begin().await?;
+        let label: Option<String> = sqlx::query_scalar(
+            "SELECT label FROM core.roles WHERE workspace_id = $1 AND id = $2 FOR SHARE",
+        )
+        .bind(workspace_id)
+        .bind(role_id)
+        .fetch_optional(&mut *tx)
+        .await?;
         let Some(label) = label else {
             return Ok(false);
         };
-        let legacy = match label.as_str() {
-            "Owner" => Role::Owner.as_str(),
-            "Admin" => Role::Admin.as_str(),
-            _ => Role::Member.as_str(),
-        };
+        let legacy = legacy_role(&label);
+        if legacy != Role::Owner {
+            members::check_owner_leaves(&mut tx, workspace_id, member_id, by_owner).await?;
+        }
         let result = sqlx::query(
             "UPDATE core.workspace_members SET role_id = $3, role = $4
              WHERE workspace_id = $1 AND id = $2",
@@ -3111,9 +3217,10 @@ impl Db {
         .bind(workspace_id)
         .bind(member_id)
         .bind(role_id)
-        .bind(legacy)
-        .execute(&self.pool)
+        .bind(legacy.as_str())
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(result.rows_affected() > 0)
     }
 
@@ -3133,11 +3240,7 @@ impl Db {
         let Some(label) = label else {
             return Ok(false);
         };
-        let legacy = match label.as_str() {
-            "Owner" => Role::Owner.as_str(),
-            "Admin" => Role::Admin.as_str(),
-            _ => Role::Member.as_str(),
-        };
+        let legacy = legacy_role(&label).as_str();
         let result = sqlx::query(
             "UPDATE core.api_keys SET role_id = $3, role = $4, updated_at = now()
              WHERE workspace_id = $1 AND id = $2 AND revoked_at IS NULL",
@@ -3436,6 +3539,7 @@ impl Db {
         let actor = Actor::default();
         let search_vector = squid_crm_core::opportunity_search_vector(input.name.as_deref());
 
+        let mut tx = self.pool.begin().await?;
         let row = sqlx::query(&format!(
             "INSERT INTO {schema}.opportunity
                 (name, amount, close_date, stage, position, created_by, updated_by,
@@ -3454,8 +3558,12 @@ impl Db {
         .bind(input.company_id)
         .bind(input.point_of_contact_id)
         .bind(input.owner_id)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
+        if input.stage.is_some() {
+            check_stage_fields(&mut tx, &schema, row.get("id"), None).await?;
+        }
+        tx.commit().await?;
         Ok(row_to_opportunity(&row))
     }
 
@@ -3523,6 +3631,14 @@ impl Db {
         };
         let search_vector = squid_crm_core::opportunity_search_vector(name.as_deref());
 
+        let mut tx = self.pool.begin().await?;
+        let from: Option<Uuid> = sqlx::query_scalar(&format!(
+            "SELECT pipeline_stage_id FROM {schema}.opportunity WHERE id = $1 FOR UPDATE"
+        ))
+        .bind(opportunity_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .flatten();
         let row = sqlx::query(&format!(
             "UPDATE {schema}.opportunity
              SET name = $2, amount = $3::jsonb, close_date = $4, stage = $5,
@@ -3541,8 +3657,12 @@ impl Db {
         .bind(company_id)
         .bind(point_of_contact_id)
         .bind(owner_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
+        if row.is_some() && input.stage.value().is_some() {
+            check_stage_fields(&mut tx, &schema, opportunity_id, from).await?;
+        }
+        tx.commit().await?;
         Ok(row.as_ref().map(row_to_opportunity))
     }
 

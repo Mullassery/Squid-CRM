@@ -24,6 +24,7 @@ use squid_crm_db::crm::pipeline::{
 };
 use squid_crm_db::crm::query::{RecordQuery, MAX_PAGE};
 use squid_crm_db::crm::view::{ViewInput, ViewPatch};
+use squid_crm_db::crm::voxora::VoxoraCall;
 use squid_crm_db::crm::CrmError;
 use uuid::Uuid;
 
@@ -35,13 +36,13 @@ const MAX_BULK: usize = 200;
 const MAX_IMPORT: usize = 2000;
 const MAX_EXPORT: i64 = 10_000;
 
-pub enum Fail {
+pub(crate) enum Fail {
     App(AppError),
     /// Fields a stage needs, as (key, label).
     Missing(Vec<(String, String)>),
 }
 
-type Answer<T = Json<Value>> = Result<T, Fail>;
+pub(crate) type Answer<T = Json<Value>> = Result<T, Fail>;
 
 impl IntoResponse for Fail {
     fn into_response(self) -> Response {
@@ -74,18 +75,20 @@ impl From<anyhow::Error> for Fail {
             Ok(CrmError::Invalid(message)) => Fail::App(AppError::BadRequest(message)),
             Ok(CrmError::NotFound(message)) => Fail::App(AppError::NotFound(message)),
             Ok(CrmError::Conflict(message)) => Fail::App(AppError::Conflict(message)),
+            Ok(CrmError::Forbidden(message)) => Fail::App(AppError::Forbidden(message)),
+            Ok(CrmError::Busy(message)) => Fail::App(AppError::TooManyRequests(message)),
             Ok(CrmError::MissingFields(fields)) => Fail::Missing(fields),
             Err(error) => Fail::App(AppError::Internal(error)),
         }
     }
 }
 
-fn bad(message: impl Into<String>) -> Fail {
+pub(crate) fn bad(message: impl Into<String>) -> Fail {
     Fail::App(AppError::BadRequest(message.into()))
 }
 
 /// Parse a body so that the client is told what is wrong with it.
-fn body<T: DeserializeOwned>(bytes: &[u8]) -> Answer<T> {
+pub(crate) fn body<T: DeserializeOwned>(bytes: &[u8]) -> Answer<T> {
     serde_json::from_slice(bytes).map_err(|error| bad(format!("Invalid body: {error}")))
 }
 
@@ -165,6 +168,7 @@ pub fn routes() -> Router<AppState> {
             post(ingest_messages),
         )
         .route("/rest/crm/ingest/pyoutreach/people", post(ingest_people))
+        .route("/rest/crm/ingest/voxora/calls", post(ingest_calls))
 }
 
 async fn may_configure(state: &AppState, headers: &HeaderMap) -> Answer<AuthContext> {
@@ -184,50 +188,70 @@ async fn may_configure(state: &AppState, headers: &HeaderMap) -> Answer<AuthCont
 
 /// Tell webhooks about a change, with the record as the REST API shows it.
 /// Custom objects have never sent webhooks and still do not.
-async fn announce(state: &AppState, workspace_id: Uuid, object: &str, id: Uuid, action: &str) {
-    let db = &state.db;
-    let record = async {
-        anyhow::Ok(
-            match object {
-                "person" => db
-                    .get_person(workspace_id, id)
-                    .await?
-                    .map(serde_json::to_value),
-                "company" => db
-                    .get_company(workspace_id, id)
-                    .await?
-                    .map(serde_json::to_value),
-                "opportunity" => db
-                    .get_opportunity(workspace_id, id)
-                    .await?
-                    .map(serde_json::to_value),
-                "task" => db
-                    .get_task(workspace_id, id)
-                    .await?
-                    .map(serde_json::to_value),
-                "note" => db
-                    .get_note(workspace_id, id)
-                    .await?
-                    .map(serde_json::to_value),
-                "lead" => {
-                    let mut record =
-                        db.read_record(workspace_id, "lead", id).await?["fields"].take();
-                    record["id"] = json!(id);
-                    Some(Ok(record))
-                }
-                _ => None,
-            }
-            .transpose()?,
-        )
-    }
-    .await;
-    match record {
+pub(crate) async fn announce(
+    state: &AppState,
+    workspace_id: Uuid,
+    object: &str,
+    id: Uuid,
+    action: &str,
+) {
+    match record_payload(state, workspace_id, object, id).await {
         Ok(Some(record)) => {
             emit_webhooks(state, workspace_id, &format!("{object}.{action}"), record).await
         }
         Ok(None) => {}
         Err(error) => tracing::error!(%error, object, %id, "webhook payload could not be read"),
     }
+}
+
+/// A record as webhooks carry it. None for custom objects, or if it is gone.
+pub(crate) async fn record_payload(
+    state: &AppState,
+    workspace_id: Uuid,
+    object: &str,
+    id: Uuid,
+) -> anyhow::Result<Option<Value>> {
+    let db = &state.db;
+    Ok(match object {
+        "person" => db
+            .get_person(workspace_id, id)
+            .await?
+            .map(serde_json::to_value),
+        "company" => db
+            .get_company(workspace_id, id)
+            .await?
+            .map(serde_json::to_value),
+        "opportunity" => db
+            .get_opportunity(workspace_id, id)
+            .await?
+            .map(serde_json::to_value),
+        "task" => db
+            .get_task(workspace_id, id)
+            .await?
+            .map(serde_json::to_value),
+        "note" => db
+            .get_note(workspace_id, id)
+            .await?
+            .map(serde_json::to_value),
+        "lead" => {
+            let mut record = match db.read_record(workspace_id, "lead", id).await {
+                Ok(mut record) => record["fields"].take(),
+                Err(error)
+                    if matches!(
+                        error.downcast_ref::<CrmError>(),
+                        Some(CrmError::NotFound(_))
+                    ) =>
+                {
+                    return Ok(None)
+                }
+                Err(error) => return Err(error),
+            };
+            record["id"] = json!(id);
+            Some(Ok(record))
+        }
+        _ => None,
+    }
+    .transpose()?)
 }
 
 async fn announce_gone(state: &AppState, workspace_id: Uuid, object: &str, id: Uuid, soft: bool) {
@@ -253,6 +277,11 @@ async fn config(State(state): State<AppState>, headers: HeaderMap) -> Answer {
     Ok(Json(json!({
         "leads": state.db.has_leads(auth.workspace_id).await?,
         "memberId": state.db.member_id(auth.workspace_id, auth.user_id).await?,
+        // The member sees where text would go before asking.
+        "assist": state.config.ai.as_ref().map(|ai| json!({
+            "model": ai.model,
+            "host": reqwest::Url::parse(&ai.base_url).ok().and_then(|u| u.host_str().map(str::to_string)),
+        })),
         "can": {
             "read": can(Capability::Read).await?,
             "update": can(Capability::Update).await?,
@@ -260,6 +289,8 @@ async fn config(State(state): State<AppState>, headers: HeaderMap) -> Answer {
             "destroy": can(Capability::Destroy).await?,
             "shareViews": has_permission(&state, &auth, "VIEWS").await.unwrap_or(false),
             "configure": has_permission(&state, &auth, "DATA_MODEL").await.unwrap_or(false),
+            "automate": has_permission(&state, &auth, "WORKFLOWS").await.unwrap_or(false),
+            "connect": has_permission(&state, &auth, "API_KEYS_AND_WEBHOOKS").await.unwrap_or(false),
         },
     })))
 }
@@ -1604,6 +1635,27 @@ async fn ingest_messages(
     let [applied, duplicates, unmatched, ignored] = counts;
     Ok(Json(
         json!({"applied": applied, "duplicates": duplicates, "unmatched": unmatched, "ignored": ignored}),
+    ))
+}
+
+/// Finished calls from Voxora-Studio. No webhooks either, for the same reason.
+async fn ingest_calls(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    bytes: axum::body::Bytes,
+) -> Answer {
+    let auth = require_capability(&state, &headers, Capability::Update).await?;
+    let mut counts = [0usize; 4];
+    for call in rows::<VoxoraCall>(&bytes)? {
+        let outcome = state
+            .db
+            .ingest_voxora_call(auth.workspace_id, &call)
+            .await?;
+        counts[outcome as usize] += 1;
+    }
+    let [applied, updated, unmatched, ignored] = counts;
+    Ok(Json(
+        json!({"applied": applied, "updated": updated, "unmatched": unmatched, "ignored": ignored}),
     ))
 }
 

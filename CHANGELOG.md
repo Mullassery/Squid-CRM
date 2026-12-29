@@ -21,10 +21,65 @@ on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   with duplicate merging, and a page for audiences.
 - `/rest/crm` (`docs/crm-api.md`), also in `/openapi.json`.
 - Webhook events `lead.*` and `activity.*`, sent only to hooks that name them.
+- Automation rules on record events and schedules: set fields, assign, create a
+  task, move a stage, send to a webhook. With run history, retries and limits
+  against loops.
+- Lead assignment in turn or by load, with a deadline for the first answer.
+- Lead scores from rules, with their reasons on the lead.
+- Web forms (`/f/{id}`) that create leads and keep the consent wording.
+- Calls from Voxora-Studio on the timeline of a person or lead
+  (`/rest/crm/ingest/voxora/calls`).
+- Calls and messages reported by any other phone or messaging provider.
+- Optional AI summaries and filters from plain words (`SQUID_CRM_AI_*`). Off by
+  default; nothing is sent about restricted people.
+- The web client can be installed on phones and desktops.
+- Retention targets `stale_leads` and `reported_calls_and_messages`.
+- Webhook events `form.submitted` and `automation.triggered`, sent only to hooks
+  that are named.
 - Dark theme, a phone layout, and browser tests (`npm run test:e2e`).
+
+- Invitations: an administrator makes a one-time link (7 days) for an address and
+  a role. Members can be removed, which signs them out at once.
 
 ### Fixed
 
+- Data-subject requests skipped leads in part: restrictions, objections and
+  corrections did not reach them, a restriction was lost on conversion and on
+  merging, and a restored backup could bring an erased lead back.
+
+### Security
+
+- GraphQL ignored the caller's role on bulk people operations
+  (`createPeople`, `updatePeople`, `deletePeople`, `destroyPeople`,
+  `restorePeople`), on bulk task and note targets, `destroyTaskTarget`,
+  `destroyNoteTarget`, `search`, `task`, `note` and reading targets: any
+  member could read, change or permanently delete those records.
+- Any member could create an API key with the Admin role, or a new token for an
+  administrator's key, and so become one. API keys, webhooks (whose signing
+  secrets were readable) and indexes now need an administrator. **Review
+  existing API keys, and rotate webhook secrets if members are not trusted
+  with them.**
+- Administrators could make themselves owner. Owners are now made and changed by
+  owners only, and a workspace always keeps one.
+- Deleting a role in use turned its holders into Members, which could allow them
+  more. It is refused now.
+
+### Changed
+
+- YAML files are read and written by a maintained library. Configuration exports
+  and schedules from earlier releases keep their meaning.
+- `createApiKey` with an unknown `roleId` fails; it used to create a key with the
+  caller's own role.
+- `/rest/opportunities`, its CSV import and GraphQL ask for the fields a stage
+  requires when they set `stage`, as `/rest/crm` does (409).
+
+### Fixed
+
+- Signing up while a server starts no longer fails with a 500: creating a
+  workspace could deadlock with the core migrations (seen on PostgreSQL 16.16).
+- Web client: someone whose session was revoked or had expired got an empty page
+  they could not leave. They get the sign-in page now, and if the server cannot
+  be reached, a message and a retry.
 - Python client 0.4.1: the README's `create_person` example works. The client's
   code is the same as in 0.4.0.
 

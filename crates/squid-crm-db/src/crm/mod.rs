@@ -1,10 +1,14 @@
 //! CRM workspace: record timeline, associations, pipelines, saved views and
 //! reports. Tables are created by `migrations/workspace/0009_crm_workspace.sql`
-//! and, for leads, `0010_lead.sql`.
+//! and, for leads, `0010_lead.sql`; automation, scoring, forms and channel
+//! connections add `0011_automation.sql` and `0012_lead_qualification.sql`.
 
 pub mod activity;
 pub mod association;
+pub mod automation;
+pub mod channel;
 pub mod field;
+pub mod form;
 pub mod insight;
 pub mod lead;
 pub mod outreach;
@@ -12,7 +16,9 @@ pub mod pipeline;
 pub mod quality;
 pub mod query;
 pub mod record;
+pub mod scoring;
 pub mod view;
+pub mod voxora;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -41,6 +47,11 @@ pub enum CrmError {
     NotFound(String),
     #[error("{0}")]
     Conflict(String),
+    #[error("{0}")]
+    Forbidden(String),
+    /// Too much at once; reported as 429.
+    #[error("{0}")]
+    Busy(String),
     /// Fields the target stage needs and the opportunity does not have.
     /// as (key, label).
     #[error("This stage needs: {}", .0.iter().map(|f| f.1.as_str()).collect::<Vec<_>>().join(", "))]
@@ -53,6 +64,14 @@ pub(crate) fn invalid(message: impl Into<String>) -> anyhow::Error {
 
 pub(crate) fn not_found(message: impl Into<String>) -> anyhow::Error {
     CrmError::NotFound(message.into()).into()
+}
+
+/// SQL condition that nobody restricted, or objected to, the use of a person
+/// or lead. Rules, scores and AI leave the others alone.
+pub(crate) fn unrestricted_sql(alias: &str) -> String {
+    format!(
+        "NOT EXISTS (SELECT 1 FROM core.processing_restrictions x WHERE x.person_id = {alias}.id)"
+    )
 }
 
 /// SQL for a record's display name; `alias` is the table alias.
@@ -285,6 +304,13 @@ pub(crate) async fn repoint_record(
         ),
     ];
     if object == "person" {
+        // Merging must not lift a restriction or objection.
+        statements.push(
+            "INSERT INTO core.processing_restrictions (workspace_id, person_id, scope, request_id, created_at)
+             SELECT workspace_id, $3, scope, request_id, created_at FROM core.processing_restrictions
+              WHERE person_id = $2 AND $1::text IS NOT NULL ON CONFLICT DO NOTHING"
+                .into(),
+        );
         statements.push(format!(
             "UPDATE {schema}.\"crm$external_person\" SET person_id = $3
               WHERE person_id = $2 AND $1::text IS NOT NULL"

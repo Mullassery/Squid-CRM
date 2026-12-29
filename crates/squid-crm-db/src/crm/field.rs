@@ -209,6 +209,24 @@ fn built_in(object: &str, schema: &str, a: &str) -> Vec<Field> {
             text("leadSource", "Lead source", "lead_source"),
             relation("ownerId", "Owner", "owner_id", "member"),
             text("description", "Description", "description"),
+            field("score", "Score", Kind::Number, format!("{a}.score")),
+            date("assignedAt", "Assigned", "assigned_at"),
+            date("respondBy", "Respond by", "respond_by"),
+            date("firstResponseAt", "First response", "first_response_at"),
+            field(
+                "responseOverdue",
+                "Response overdue",
+                Kind::Boolean,
+                format!(
+                    "({a}.first_response_at IS NULL AND {a}.converted_at IS NULL AND COALESCE({a}.respond_by < now(), false))"
+                ),
+            ),
+            field(
+                "responseMisses",
+                "Missed response deadlines",
+                Kind::Number,
+                format!("{a}.response_misses"),
+            ),
             date("convertedAt", "Converted", "converted_at"),
             field(
                 "convertedPersonId",

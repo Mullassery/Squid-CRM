@@ -140,6 +140,15 @@ export const authApi = {
       workspaceName,
     });
   },
+  invitation(token: string) {
+    return api.post<{ email: string; workspaceName: string; roleLabel: string; hasAccount: boolean }>(
+      "/auth/invitations/lookup",
+      { token },
+    );
+  },
+  acceptInvitation(token: string, password: string) {
+    return api.post<unknown>("/auth/invitations/accept", { token, password });
+  },
   signout() {
     return api.post<{ success: boolean }>("/auth/signout");
   },

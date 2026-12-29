@@ -17,6 +17,7 @@ import { ImportDialog } from "./import-dialog";
 import { RecordDialog } from "./record-dialog";
 import { RecordSummary } from "./record-summary";
 import { Alert, Button, EmptyState, IconButton, Modal, PageHeader, Spinner } from "./ui";
+import { AssistFilter } from "./assist";
 import { Icon } from "./icons";
 
 const PAGE = 50;
@@ -31,6 +32,7 @@ function presets(object: string): { key: string; name: string; definition: ViewD
       ["Open leads", { filter: rule("status", "in", ["NEW", "CONTACTED", "QUALIFIED"]) }],
       ["My leads", { filter: all(rule("ownerId", "eq", "me"), rule("status", "in", ["NEW", "CONTACTED", "QUALIFIED"])) }],
       ["No activity for 30 days", { filter: all(rule("status", "in", ["NEW", "CONTACTED", "QUALIFIED"]), stale) }],
+      ["Waiting for an answer", { filter: all(rule("status", "in", ["NEW", "CONTACTED", "QUALIFIED"]), rule("respondBy", "isNotEmpty"), rule("firstResponseAt", "isEmpty")), sort: [{ field: "respondBy" }] }],
     ],
     person: [
       ["No activity for 30 days", { filter: stale }],
@@ -255,7 +257,7 @@ export function RecordsView({ object, title, singular: one, description }: { obj
         </div>
 
         {panel === "filter" && fields ? (
-          <div className="list-panel"><FilterBuilder filter={asGroup(view.filter)} fields={fields} onChange={(filter: Group) => change({ filter })} /></div>
+          <div className="list-panel stack"><AssistFilter object={object} onFilter={(filter) => change({ filter })} /><FilterBuilder filter={asGroup(view.filter)} fields={fields} onChange={(filter: Group) => change({ filter })} /></div>
         ) : null}
         {panel === "columns" && fields ? <ColumnEditor fields={sortable} columns={columns} onChange={(next) => change({ columns: next })} /> : null}
 

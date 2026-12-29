@@ -21,7 +21,7 @@ use squid_crm_core::{
     CreateOpportunityInput, CreatePersonInput, CreateTaskInput, CreateTaskTargetInput, DateOp,
     FilterExpr, FindManyResponse, Note, NoteTarget, Opportunity, PageInfo, StringOp, Task,
     TaskTarget, UpdateCompanyInput, UpdateNoteInput, UpdateNoteTargetInput, UpdateOpportunityInput,
-    UpdatePersonInput, UpdateTaskInput, UpdateTaskTargetInput, UuidOp,
+    UpdatePersonInput, UpdateTaskInput, UpdateTaskTargetInput, UuidOp, WebhookRecord,
 };
 use squid_crm_db::{OrderTerm, PersonColumn};
 use uuid::Uuid;
@@ -586,7 +586,7 @@ pub(crate) fn csv_response(rows: Vec<Vec<String>>) -> AppResult<axum::response::
 // Audiences are persisted `FilterExpr` segmentation; membership is always
 // re-materialized through the same compile path used by /rest/people, and
 // exports are versioned snapshots. This surface is intentionally separate
-// from the Twenty-style /rest/* object routes.
+// from the /rest/* object routes.
 
 #[derive(Debug, Deserialize)]
 pub struct CreateAudienceInput {
@@ -1046,6 +1046,7 @@ pub async fn list_audience_exports(
     Path(id): Path<Uuid>,
 ) -> AppResult<Json<serde_json::Value>> {
     let auth = require_capability(&state, &headers, Capability::Read).await?;
+    load_audience_for_workspace(&state, auth.workspace_id, id).await?;
     let records = state
         .db
         .list_audience_exports(auth.workspace_id, id)
@@ -1246,7 +1247,7 @@ pub async fn import_opportunities(
     let auth = require_capability(&state, &headers, Capability::Update).await?;
     let (columns, rows) = csv_import_rows(&body)?;
     let mut imported = 0i64;
-    for values in rows {
+    for (row, values) in rows.into_iter().enumerate() {
         let input = CreateOpportunityInput {
             name: csv_value(&columns, &values, "name"),
             stage: csv_value(&columns, &values, "stage")
@@ -1269,7 +1270,13 @@ pub async fn import_opportunities(
             .db
             .create_opportunity(auth.workspace_id, &input)
             .await
-            .map_err(AppError::Internal)?;
+            .map_err(|error| match crate::members::app_error(error) {
+                AppError::Conflict(message) => AppError::Conflict(format!(
+                    "Row {}: {message}. {imported} imported before it",
+                    row + 1
+                )),
+                other => other,
+            })?;
         imported += 1;
     }
     Ok(Json(json!({ "imported": imported })))
@@ -2154,7 +2161,7 @@ pub async fn create_opportunity(
         .db
         .create_opportunity(auth.workspace_id, &input)
         .await
-        .map_err(AppError::Internal)?;
+        .map_err(crate::members::app_error)?;
     let mut body = json!({ "data": { "createOpportunity": opportunity } });
     shape.project(
         &mut body["data"]["createOpportunity"],
@@ -2184,7 +2191,7 @@ pub async fn update_opportunity(
         .db
         .update_opportunity(auth.workspace_id, id, &input)
         .await
-        .map_err(AppError::Internal)?
+        .map_err(crate::members::app_error)?
         .ok_or_else(|| AppError::NotFound("Record not found".to_string()))?;
     let mut body = json!({ "data": { "updateOpportunity": opportunity } });
     shape.project(
@@ -3505,14 +3512,16 @@ const WEBHOOK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Events a `*` subscription does not include. PyCustomerHub rejects objects
 /// it does not know, so these go only to webhooks that name them.
 fn named_only(operation: &str) -> bool {
-    operation.starts_with("lead.") || operation.starts_with("activity.")
+    ["lead.", "activity.", "form.", "automation."]
+        .iter()
+        .any(|object| operation.starts_with(object))
 }
 
 pub(crate) async fn emit_webhooks(
     state: &AppState,
     workspace_id: Uuid,
     operation: &str,
-    mut payload: serde_json::Value,
+    payload: serde_json::Value,
 ) {
     let Ok(mut hooks) = state.db.list_webhooks(workspace_id).await else {
         return;
@@ -3522,6 +3531,17 @@ pub(crate) async fn emit_webhooks(
             .iter()
             .any(|value| value == operation || (value == "*" && !named_only(operation)))
     });
+    send_webhooks(state, workspace_id, hooks, operation, payload).await;
+}
+
+/// Sign, log and deliver an event to these webhooks.
+pub(crate) async fn send_webhooks(
+    state: &AppState,
+    workspace_id: Uuid,
+    hooks: Vec<WebhookRecord>,
+    operation: &str,
+    mut payload: serde_json::Value,
+) {
     if hooks.is_empty() {
         return;
     }
@@ -3967,6 +3987,7 @@ async fn execute_job(state: &AppState, job: &squid_crm_db::JobRecord) -> AppResu
                 .map_err(AppError::Internal)?;
             Ok(())
         }
+        "automation.webhook" => crate::automation::send_webhook(state, job).await,
         "webhook.replay" => {
             let id = job
                 .payload
@@ -4904,201 +4925,6 @@ fn parse_datetime(raw: &str) -> AppResult<chrono::DateTime<chrono::Utc>> {
     Err(AppError::BadRequest(format!("Invalid date value '{raw}'")))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cursor_round_trips_and_matches_canonical_encoding() {
-        let id = Uuid::parse_str("6c774d80-730f-4e23-b707-39053977cbff").unwrap();
-        let cursor = encode_cursor(id);
-        assert_eq!(
-            cursor,
-            "eyJpZCI6IjZjNzc0ZDgwLTczMGYtNGUyMy1iNzA3LTM5MDUzOTc3Y2JmZiJ9"
-        );
-        assert_eq!(decode_cursor(&cursor).unwrap(), id);
-    }
-
-    #[test]
-    fn rejects_invalid_cursor() {
-        assert!(decode_cursor("not-base64").is_err());
-    }
-
-    #[test]
-    fn parses_rest_filter_language() {
-        assert_eq!(
-            parse_filter("jobTitle[eq]:Engineer").unwrap(),
-            FilterExpr::JobTitle(StringOp::Eq("Engineer".to_string()))
-        );
-        assert_eq!(
-            parse_filter("createdAt[gte]:\"2024-01-01\"").unwrap(),
-            FilterExpr::CreatedAt(DateOp::Gte(
-                chrono::DateTime::parse_from_rfc3339("2024-01-01T00:00:00Z")
-                    .unwrap()
-                    .with_timezone(&chrono::Utc)
-            ))
-        );
-        assert!(matches!(
-            parse_filter("or(name.firstName[eq]:Ada,name.firstName[eq]:Alan)").unwrap(),
-            FilterExpr::Or(items) if items.len() == 2
-        ));
-        assert!(matches!(
-            parse_filter("not(id[is]:NULL)").unwrap(),
-            FilterExpr::Not(_)
-        ));
-        assert!(matches!(
-            parse_filter("companyId[eq]:6c774d80-730f-4e23-b707-39053977cbff").unwrap(),
-            FilterExpr::CompanyId(UuidOp::Eq(_))
-        ));
-        assert_eq!(
-            parse_filter("companyId[is]:NULL").unwrap(),
-            FilterExpr::CompanyId(UuidOp::IsNull(true))
-        );
-        assert!(parse_filter("jobTitle[is]:MAYBE").is_err());
-        assert!(parse_filter("bogus[eq]:x").is_err());
-        assert!(parse_filter("name.firstName[eq]").is_err());
-    }
-
-    #[test]
-    fn rejects_injected_order_by() {
-        assert!(parse_order_by(Some("createdAt; DROP TABLE person")).is_err());
-        assert!(parse_order_by(Some("createdAt[BadDirection]")).is_err());
-        assert!(parse_order_by(Some("-createdAt")).is_err());
-    }
-
-    #[test]
-    fn http_job_url_blocks_localhost_and_private_ranges() {
-        let allowed: Vec<String> = Vec::new();
-
-        assert!(http_job_url_allowed(
-            "https://api.example.com/webhook",
-            &allowed,
-            false
-        ));
-        assert!(!http_job_url_allowed(
-            "http://localhost:3000/hook",
-            &allowed,
-            false
-        ));
-        assert!(!http_job_url_allowed(
-            "http://service.localhost/hook",
-            &allowed,
-            false
-        ));
-        assert!(!http_job_url_allowed(
-            "http://10.0.0.1/hook",
-            &allowed,
-            false
-        ));
-        assert!(!http_job_url_allowed(
-            "http://172.16.0.1/hook",
-            &allowed,
-            false
-        ));
-        assert!(!http_job_url_allowed(
-            "http://192.168.1.1/hook",
-            &allowed,
-            false
-        ));
-        assert!(!http_job_url_allowed(
-            "http://127.0.0.1/hook",
-            &allowed,
-            false
-        ));
-        assert!(!http_job_url_allowed(
-            "http://169.254.169.254/hook",
-            &allowed,
-            false
-        ));
-        assert!(!http_job_url_allowed(
-            "http://0.0.0.0/hook",
-            &allowed,
-            false
-        ));
-        assert!(!http_job_url_allowed("http://[::1]/hook", &allowed, false));
-        assert!(!http_job_url_allowed(
-            "http://[fd00::1]/hook",
-            &allowed,
-            false
-        ));
-        assert!(!http_job_url_allowed(
-            "http://[fe80::1]/hook",
-            &allowed,
-            false
-        ));
-        assert!(!http_job_url_allowed(
-            "gopher://evil.internal/hook",
-            &allowed,
-            false
-        ));
-        assert!(!http_job_url_allowed("file:///etc/passwd", &allowed, false));
-        assert!(!http_job_url_allowed("not a url", &allowed, false));
-        assert!(!http_job_url_allowed("", &allowed, false));
-    }
-
-    #[test]
-    fn http_job_url_allows_explicitly_listed_hosts() {
-        let allowed: Vec<String> = vec!["internal.service".to_string()];
-
-        assert!(http_job_url_allowed(
-            "http://internal.service/hook",
-            &allowed,
-            false
-        ));
-        assert!(http_job_url_allowed(
-            "http://other.service/hook",
-            &allowed,
-            false
-        ));
-        assert!(!http_job_url_allowed(
-            "http://localhost:3000/hook",
-            &allowed,
-            false
-        ));
-    }
-
-    #[test]
-    fn http_job_url_allows_private_when_opted_in() {
-        let allowed: Vec<String> = Vec::new();
-
-        assert!(!http_job_url_allowed(
-            "http://10.0.0.1/hook",
-            &allowed,
-            false
-        ));
-        assert!(http_job_url_allowed("http://10.0.0.1/hook", &allowed, true));
-        assert!(http_job_url_allowed(
-            "http://localhost:3000/hook",
-            &allowed,
-            true
-        ));
-    }
-
-    #[test]
-    fn order_by_rejects_unknown_fields() {
-        assert!(parse_order_by(Some("id[AscNullsFirst]")).is_ok());
-        assert!(parse_order_by(Some("createdAt[DescNullsLast]")).is_ok());
-        assert!(parse_order_by(Some("name.firstName[AscNullsFirst]")).is_ok());
-
-        assert!(parse_order_by(Some("passwordHash[AscNullsFirst]")).is_err());
-        assert!(parse_order_by(Some("nonexistent.field[AscNullsFirst]")).is_err());
-        assert!(parse_order_by(Some("1=1[AscNullsFirst]")).is_err());
-        assert!(parse_order_by(Some("id; DROP TABLE people[AscNullsFirst]")).is_err());
-    }
-
-    #[test]
-    fn order_by_rejects_invalid_directions() {
-        assert!(parse_order_by(Some("id[AscNullsFirst]")).is_ok());
-        assert!(parse_order_by(Some("id[DescNullsLast]")).is_ok());
-        assert!(parse_order_by(Some("id")).is_ok());
-
-        assert!(parse_order_by(Some("id[ASC]")).is_err());
-        assert!(parse_order_by(Some("id[DESC]")).is_err());
-        assert!(parse_order_by(Some("id[invalid]")).is_err());
-        assert!(parse_order_by(Some("id[]")).is_err());
-    }
-}
-
 const GROUP_PERSON_FIELDS: &[&str] = &[
     "id",
     "createdAt",
@@ -5479,4 +5305,199 @@ pub async fn group_by_note_targets(
         records,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_round_trips_and_matches_canonical_encoding() {
+        let id = Uuid::parse_str("6c774d80-730f-4e23-b707-39053977cbff").unwrap();
+        let cursor = encode_cursor(id);
+        assert_eq!(
+            cursor,
+            "eyJpZCI6IjZjNzc0ZDgwLTczMGYtNGUyMy1iNzA3LTM5MDUzOTc3Y2JmZiJ9"
+        );
+        assert_eq!(decode_cursor(&cursor).unwrap(), id);
+    }
+
+    #[test]
+    fn rejects_invalid_cursor() {
+        assert!(decode_cursor("not-base64").is_err());
+    }
+
+    #[test]
+    fn parses_rest_filter_language() {
+        assert_eq!(
+            parse_filter("jobTitle[eq]:Engineer").unwrap(),
+            FilterExpr::JobTitle(StringOp::Eq("Engineer".to_string()))
+        );
+        assert_eq!(
+            parse_filter("createdAt[gte]:\"2024-01-01\"").unwrap(),
+            FilterExpr::CreatedAt(DateOp::Gte(
+                chrono::DateTime::parse_from_rfc3339("2024-01-01T00:00:00Z")
+                    .unwrap()
+                    .with_timezone(&chrono::Utc)
+            ))
+        );
+        assert!(matches!(
+            parse_filter("or(name.firstName[eq]:Ada,name.firstName[eq]:Alan)").unwrap(),
+            FilterExpr::Or(items) if items.len() == 2
+        ));
+        assert!(matches!(
+            parse_filter("not(id[is]:NULL)").unwrap(),
+            FilterExpr::Not(_)
+        ));
+        assert!(matches!(
+            parse_filter("companyId[eq]:6c774d80-730f-4e23-b707-39053977cbff").unwrap(),
+            FilterExpr::CompanyId(UuidOp::Eq(_))
+        ));
+        assert_eq!(
+            parse_filter("companyId[is]:NULL").unwrap(),
+            FilterExpr::CompanyId(UuidOp::IsNull(true))
+        );
+        assert!(parse_filter("jobTitle[is]:MAYBE").is_err());
+        assert!(parse_filter("bogus[eq]:x").is_err());
+        assert!(parse_filter("name.firstName[eq]").is_err());
+    }
+
+    #[test]
+    fn rejects_injected_order_by() {
+        assert!(parse_order_by(Some("createdAt; DROP TABLE person")).is_err());
+        assert!(parse_order_by(Some("createdAt[BadDirection]")).is_err());
+        assert!(parse_order_by(Some("-createdAt")).is_err());
+    }
+
+    #[test]
+    fn http_job_url_blocks_localhost_and_private_ranges() {
+        let allowed: Vec<String> = Vec::new();
+
+        assert!(http_job_url_allowed(
+            "https://api.example.com/webhook",
+            &allowed,
+            false
+        ));
+        assert!(!http_job_url_allowed(
+            "http://localhost:3000/hook",
+            &allowed,
+            false
+        ));
+        assert!(!http_job_url_allowed(
+            "http://service.localhost/hook",
+            &allowed,
+            false
+        ));
+        assert!(!http_job_url_allowed(
+            "http://10.0.0.1/hook",
+            &allowed,
+            false
+        ));
+        assert!(!http_job_url_allowed(
+            "http://172.16.0.1/hook",
+            &allowed,
+            false
+        ));
+        assert!(!http_job_url_allowed(
+            "http://192.168.1.1/hook",
+            &allowed,
+            false
+        ));
+        assert!(!http_job_url_allowed(
+            "http://127.0.0.1/hook",
+            &allowed,
+            false
+        ));
+        assert!(!http_job_url_allowed(
+            "http://169.254.169.254/hook",
+            &allowed,
+            false
+        ));
+        assert!(!http_job_url_allowed(
+            "http://0.0.0.0/hook",
+            &allowed,
+            false
+        ));
+        assert!(!http_job_url_allowed("http://[::1]/hook", &allowed, false));
+        assert!(!http_job_url_allowed(
+            "http://[fd00::1]/hook",
+            &allowed,
+            false
+        ));
+        assert!(!http_job_url_allowed(
+            "http://[fe80::1]/hook",
+            &allowed,
+            false
+        ));
+        assert!(!http_job_url_allowed(
+            "gopher://evil.internal/hook",
+            &allowed,
+            false
+        ));
+        assert!(!http_job_url_allowed("file:///etc/passwd", &allowed, false));
+        assert!(!http_job_url_allowed("not a url", &allowed, false));
+        assert!(!http_job_url_allowed("", &allowed, false));
+    }
+
+    #[test]
+    fn http_job_url_allows_explicitly_listed_hosts() {
+        let allowed: Vec<String> = vec!["internal.service".to_string()];
+
+        assert!(http_job_url_allowed(
+            "http://internal.service/hook",
+            &allowed,
+            false
+        ));
+        assert!(http_job_url_allowed(
+            "http://other.service/hook",
+            &allowed,
+            false
+        ));
+        assert!(!http_job_url_allowed(
+            "http://localhost:3000/hook",
+            &allowed,
+            false
+        ));
+    }
+
+    #[test]
+    fn http_job_url_allows_private_when_opted_in() {
+        let allowed: Vec<String> = Vec::new();
+
+        assert!(!http_job_url_allowed(
+            "http://10.0.0.1/hook",
+            &allowed,
+            false
+        ));
+        assert!(http_job_url_allowed("http://10.0.0.1/hook", &allowed, true));
+        assert!(http_job_url_allowed(
+            "http://localhost:3000/hook",
+            &allowed,
+            true
+        ));
+    }
+
+    #[test]
+    fn order_by_rejects_unknown_fields() {
+        assert!(parse_order_by(Some("id[AscNullsFirst]")).is_ok());
+        assert!(parse_order_by(Some("createdAt[DescNullsLast]")).is_ok());
+        assert!(parse_order_by(Some("name.firstName[AscNullsFirst]")).is_ok());
+
+        assert!(parse_order_by(Some("passwordHash[AscNullsFirst]")).is_err());
+        assert!(parse_order_by(Some("nonexistent.field[AscNullsFirst]")).is_err());
+        assert!(parse_order_by(Some("1=1[AscNullsFirst]")).is_err());
+        assert!(parse_order_by(Some("id; DROP TABLE people[AscNullsFirst]")).is_err());
+    }
+
+    #[test]
+    fn order_by_rejects_invalid_directions() {
+        assert!(parse_order_by(Some("id[AscNullsFirst]")).is_ok());
+        assert!(parse_order_by(Some("id[DescNullsLast]")).is_ok());
+        assert!(parse_order_by(Some("id")).is_ok());
+
+        assert!(parse_order_by(Some("id[ASC]")).is_err());
+        assert!(parse_order_by(Some("id[DESC]")).is_err());
+        assert!(parse_order_by(Some("id[invalid]")).is_err());
+        assert!(parse_order_by(Some("id[]")).is_err());
+    }
 }

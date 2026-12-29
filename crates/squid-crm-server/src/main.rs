@@ -50,6 +50,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(squid_crm_api::run_webhook_replay_worker(state.clone()));
     tokio::spawn(squid_crm_api::run_maintenance_worker(state.clone()));
     tokio::spawn(squid_crm_api::run_job_worker(state.clone()));
+    tokio::spawn(squid_crm_api::run_automation_worker(state.clone()));
 
     let listener = tokio::net::TcpListener::bind(&bind_addr)
         .await

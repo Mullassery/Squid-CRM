@@ -10,6 +10,7 @@ use axum::body::{to_bytes, Body};
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use axum::Router;
 use serde_json::{json, Value};
+use sqlx::Connection;
 use squid_crm_api::{app, AppState};
 use squid_crm_core::{Config, S3Config};
 use squid_crm_db::Db;
@@ -44,6 +45,7 @@ async fn test_app_with_s3(s3: Option<S3Config>) -> Router {
         s3,
         http_job_allow_private: true,
         http_job_allowed_hosts: Vec::new(),
+        ai: None,
     };
 
     app(AppState::new(db, config))
@@ -140,6 +142,25 @@ fn unique_email(tag: &str) -> String {
     format!("{tag}-{}@example.com", uuid::Uuid::new_v4().simple())
 }
 
+/// Another member of a workspace, added directly.
+async fn db_member(workspace: &str) -> uuid::Uuid {
+    let db = Db::connect(&database_url(), 1)
+        .await
+        .expect("connect test db");
+    let workspace = workspace.parse().expect("workspace id");
+    let user = db
+        .create_user(&unique_email("second"), "x")
+        .await
+        .expect("user");
+    db.add_workspace_member(workspace, user.id, squid_crm_core::Role::Member)
+        .await
+        .expect("member");
+    db.member_id(workspace, Some(user.id))
+        .await
+        .expect("member id")
+        .expect("member id")
+}
+
 async fn signup_with_access(app: &Router, email: &str) -> (String, String) {
     let response = send(
         app,
@@ -172,6 +193,12 @@ async fn signup_with_access(app: &Router, email: &str) -> (String, String) {
     (token, workspace_id)
 }
 
+/// The id of a workspace's built-in owner role.
+fn owner_role(workspace_id: &str) -> String {
+    let workspace: uuid::Uuid = workspace_id.parse().expect("workspace id");
+    uuid::Uuid::new_v5(&workspace, b"Owner").to_string()
+}
+
 /// Data APIs accept API keys, not user access tokens. Most tests therefore
 /// sign up and then mint an API key for subsequent REST/GraphQL calls.
 async fn signup(app: &Router, email: &str) -> (String, String) {
@@ -189,7 +216,7 @@ async fn signup(app: &Router, email: &str) -> (String, String) {
                     "input": {
                         "name": "integration",
                         "expiresAt": expires_at,
-                        "roleId": uuid::Uuid::new_v4().to_string()
+                        "roleId": owner_role(&workspace_id)
                     }
                 }
             })),
@@ -1242,6 +1269,23 @@ async fn api_key_lifecycle_authenticates_data_api() {
     let app = test_app().await;
     let email = unique_email("api-key");
     let (token, _workspace) = signup_with_access(&app, &email).await;
+    let roles = send(
+        &app,
+        json_request(
+            "POST",
+            "/metadata",
+            json!({ "query": "{ getApiKeyRoles { id label } }" }),
+        )
+        .with_bearer(&token),
+    )
+    .await;
+    let member_role_id = roles.body["data"]["getApiKeyRoles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|role| role["label"] == "Member")
+        .unwrap()["id"]
+        .clone();
 
     let created = send(
         &app,
@@ -1254,7 +1298,7 @@ async fn api_key_lifecycle_authenticates_data_api() {
                     "input": {
                         "name": "CI key",
                         "expiresAt": "2030-01-01T00:00:00Z",
-                        "roleId": uuid::Uuid::new_v4()
+                        "roleId": member_role_id
                     }
                 }
             }),
@@ -7645,6 +7689,38 @@ async fn role_assignment_uses_metadata_roles() {
         "Owner"
     );
 
+    // A workspace keeps an owner: the last one stays, and can hand over.
+    let second = db_member(&_workspace).await;
+    let owner_role_id = role_list
+        .iter()
+        .find(|role| role["label"] == "Owner")
+        .unwrap()["id"]
+        .clone();
+    for (member, role, expected) in [
+        (json!(member_id), json!(admin_role_id), Some("CONFLICT")),
+        (json!(second), owner_role_id, None),
+    ] {
+        let reply = send(
+            &app,
+            json_request(
+                "POST",
+                "/metadata",
+                json!({
+                    "query": "mutation($memberId: UUID!, $roleId: UUID!) { updateWorkspaceMemberRole(workspaceMemberId: $memberId, roleId: $roleId) { id } }",
+                    "variables": { "memberId": member, "roleId": role }
+                }),
+            )
+            .with_bearer(&token),
+        )
+        .await;
+        assert_eq!(
+            reply.body["errors"][0]["extensions"]["code"].as_str(),
+            expected,
+            "body: {}",
+            reply.body
+        );
+    }
+
     let updated = send(
         &app,
         json_request(
@@ -8890,4 +8966,33 @@ async fn jobs_abandoned_while_running_are_reclaimed_or_failed() {
         .execute(&pool)
         .await
         .unwrap();
+}
+
+/// Core migrations replace the trigger functions every new workspace refers
+/// to, in a different order. Without a common lock, a server starting while
+/// someone signs up can deadlock with the signup.
+#[tokio::test]
+async fn signup_waits_for_running_core_migrations() {
+    let app = test_app().await;
+    let mut migration = sqlx::PgConnection::connect(&database_url())
+        .await
+        .expect("connect test db");
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(squid_crm_db::MIGRATION_LOCK)
+        .execute(&mut migration)
+        .await
+        .expect("take migration lock");
+
+    let email = unique_email("migration-lock");
+    let signup = signup_with_access(&app, &email);
+    tokio::pin!(signup);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), &mut signup)
+            .await
+            .is_err(),
+        "signup must not create a workspace while core migrations run"
+    );
+
+    migration.close().await.expect("release migration lock");
+    signup.await;
 }

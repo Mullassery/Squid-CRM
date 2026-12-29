@@ -18,7 +18,13 @@ use crate::{
 pub const PLAN_SCHEMA: &str = "retention-plan.v1";
 
 /// Targets Squid-CRM implements; must match `privacy/retention-targets.yaml`.
-pub const TARGETS: &[&str] = &["audience_exports", "webhook_deliveries", "deleted_people"];
+pub const TARGETS: &[&str] = &[
+    "audience_exports",
+    "webhook_deliveries",
+    "deleted_people",
+    "stale_leads",
+    "reported_calls_and_messages",
+];
 
 #[derive(Debug, Deserialize)]
 pub struct Plan {
@@ -119,6 +125,9 @@ impl Db {
                     )
                     .await?
                 }
+                "stale_leads" | "reported_calls_and_messages" => {
+                    self.purge_lead_data(&item.target, cutoff, dry_run).await?
+                }
                 "deleted_people" => self.purge_deleted_people(cutoff, dry_run).await?,
                 _ => unreachable!("validated"),
             };
@@ -165,6 +174,62 @@ impl Db {
             tx.commit().await?;
         }
         Ok(rows)
+    }
+
+    /// Leads that came to nothing, or calls and messages a provider reported,
+    /// of every workspace.
+    async fn purge_lead_data(
+        &self,
+        target: &str,
+        cutoff: DateTime<Utc>,
+        dry_run: bool,
+    ) -> anyhow::Result<i64> {
+        let workspaces: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT workspace_id FROM core.workspace_migrations WHERE version = $1",
+        )
+        .bind(crate::WORKSPACE_AUTOMATION_VERSION)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut total = 0i64;
+        for workspace_id in workspaces {
+            let schema = Self::workspace_schema_name(workspace_id);
+            assert_valid_schema(&schema)?;
+            let mut tx = self.pool.begin().await?;
+            if target == "stale_leads" {
+                if !self.has_leads(workspace_id).await? {
+                    continue;
+                }
+                // Not merely old: nothing was changed or logged since either.
+                let leads: Vec<Uuid> = sqlx::query_scalar(&format!(
+                    "SELECT l.id FROM {schema}.lead l
+                      WHERE l.converted_at IS NULL AND l.created_at <= $1 AND l.updated_at <= $1
+                        AND NOT EXISTS (SELECT 1 FROM {schema}.\"crm$activity_target\" t
+                              JOIN {schema}.\"crm$activity\" a ON a.id = t.activity_id
+                             WHERE t.object_name = 'lead' AND t.record_id = l.id AND a.occurred_at > $1)"
+                ))
+                .bind(cutoff)
+                .fetch_all(&mut *tx)
+                .await?;
+                total += leads.len() as i64;
+                if !leads.is_empty() {
+                    purge_leads(&mut tx, &schema, &leads).await?;
+                }
+            } else {
+                total += sqlx::query(&format!(
+                    "DELETE FROM {schema}.\"crm$activity\" WHERE (source LIKE 'CHANNEL:%' OR source = 'VOXORA') AND occurred_at <= $1"
+                ))
+                .bind(cutoff)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected() as i64;
+            }
+            if dry_run {
+                tx.rollback().await?;
+            } else {
+                tx.commit().await?;
+            }
+        }
+        Ok(total)
     }
 
     /// Hard-delete people soft-deleted at or before `cutoff`, one workspace

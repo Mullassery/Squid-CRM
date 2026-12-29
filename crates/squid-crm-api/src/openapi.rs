@@ -66,6 +66,15 @@ const CRM: &[(&str, &str, &str, &str)] = &[
     ("activities/{id}", "delete", "write", "Delete an activity"),
     ("associations", "post", "write", "Relate two records"),
     ("associations/{id}", "delete", "write", "Remove a relation"),
+    ("invitations", "get", "read", "Open invitations"),
+    ("invitations", "post", "write", "Invite someone by link"),
+    (
+        "invitations/{id}",
+        "delete",
+        "write",
+        "Withdraw an invitation",
+    ),
+    ("members/{id}", "delete", "write", "Remove a member"),
     ("pipelines", "get", "read", "Pipelines with their stages"),
     ("pipelines", "post", "write", "Create a pipeline"),
     ("pipelines/{id}", "patch", "write", "Update a pipeline"),
@@ -131,6 +140,99 @@ const CRM: &[(&str, &str, &str, &str)] = &[
         "post",
         "write",
         "Learn which person a profile is",
+    ),
+    (
+        "ingest/voxora/calls",
+        "post",
+        "write",
+        "Take finished calls from Voxora-Studio",
+    ),
+    ("automations", "get", "read", "List automation rules"),
+    ("automations", "post", "write", "Create an automation rule"),
+    (
+        "automations/order",
+        "post",
+        "write",
+        "Set the order rules run in",
+    ),
+    ("automations/runs", "get", "read", "What rules did"),
+    (
+        "automations/{id}",
+        "get",
+        "read",
+        "Fetch one automation rule",
+    ),
+    (
+        "automations/{id}",
+        "put",
+        "write",
+        "Replace an automation rule",
+    ),
+    (
+        "automations/{id}",
+        "delete",
+        "write",
+        "Delete an automation rule",
+    ),
+    ("lead-scoring", "get", "read", "Scoring rules"),
+    (
+        "lead-scoring",
+        "put",
+        "write",
+        "Replace the scoring rules and score all leads",
+    ),
+    (
+        "leads/{id}/score",
+        "get",
+        "read",
+        "A lead's score and its reasons",
+    ),
+    ("forms", "get", "read", "List web forms"),
+    ("forms", "post", "write", "Create a web form"),
+    ("forms/{id}", "put", "write", "Replace a web form"),
+    ("forms/{id}", "delete", "write", "Delete a web form"),
+    (
+        "consents/{object}/{id}",
+        "get",
+        "read",
+        "What a lead or person agreed to in forms",
+    ),
+    (
+        "channels",
+        "get",
+        "read",
+        "List phone and messaging providers",
+    ),
+    (
+        "channels",
+        "post",
+        "write",
+        "Add a phone or messaging provider",
+    ),
+    (
+        "channels/{id}",
+        "put",
+        "write",
+        "Replace a provider's settings",
+    ),
+    ("channels/{id}", "delete", "write", "Remove a provider"),
+    (
+        "channels/{id}/token",
+        "post",
+        "write",
+        "Issue a new token for a provider",
+    ),
+    (
+        "assist/record/{object}/{id}",
+        "post",
+        "read",
+        "Summarize a record, if the server has an AI provider",
+    ),
+    (
+        "assist/filter/{object}",
+        "post",
+        "read",
+        "Turn words into a filter, if the server has an AI provider",
     ),
 ];
 
@@ -256,6 +358,14 @@ fn all_paths() -> Value {
         json!({"post": operation("signout", "auth", "Revoke the current session", false)}),
     );
     paths.insert(
+        "/auth/invitations/lookup".into(),
+        json!({"post": operation("lookupInvitation", "auth", "What an invitation is for", true)}),
+    );
+    paths.insert(
+        "/auth/invitations/accept".into(),
+        json!({"post": operation("acceptInvitation", "auth", "Join the workspace", true)}),
+    );
+    paths.insert(
         "/graphql".into(),
         json!({
             "get": operation("graphqlPlayground", "graphql", "GraphQL playground", false),
@@ -268,6 +378,17 @@ fn all_paths() -> Value {
             "get": operation("metadataPlayground", "graphql", "Metadata GraphQL playground", false),
             "post": operation("metadataGraphql", "graphql", "Execute a metadata GraphQL operation", true)
         }),
+    );
+    paths.insert(
+        "/public/forms/{id}".into(),
+        json!({
+            "get": operation("showForm", "public", "A web form and a token to send it with", false),
+            "post": operation("submitForm", "public", "Send a web form", true)
+        }),
+    );
+    paths.insert(
+        "/hooks/channels/{id}".into(),
+        json!({"post": operation("channelEvent", "public", "A call or message reported by a provider", true)}),
     );
     paths.insert(
         "/files/upload/{id}".into(),
@@ -286,7 +407,7 @@ pub fn document() -> Value {
         "info": {
             "title": "Squid-CRM API",
             "version": env!("CARGO_PKG_VERSION"),
-            "description": "Self-hostable CRM backend, API-compatible with Twenty. \
+            "description": "Self-hostable CRM backend with REST and GraphQL APIs. \
                 Request/response bodies are described generically here; see docs/api.md \
                 and the GraphQL schema for field-level contracts."
         },
@@ -327,7 +448,13 @@ mod tests {
             assert!(paths.contains_key(&format!("/rest/{resource}/groupBy")));
         }
         // Every workspace route is described, and nothing that does not exist.
-        let router = include_str!("crm.rs");
+        let router = concat!(
+            include_str!("crm.rs"),
+            include_str!("members.rs"),
+            include_str!("automation.rs"),
+            include_str!("intake.rs"),
+            include_str!("assist.rs")
+        );
         let mut served: Vec<&str> = router
             .split('"')
             .filter(|s| s.starts_with("/rest/crm/") && !s.contains(' '))

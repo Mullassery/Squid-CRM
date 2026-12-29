@@ -117,6 +117,15 @@ export default function ApiKeysPage() {
     }
   }
 
+  if (keys.error) {
+    return (
+      <>
+        <PageHeader title="API keys" />
+        <Alert tone="error">{keys.error}</Alert>
+      </>
+    );
+  }
+
   return (
     <>
       <PageHeader

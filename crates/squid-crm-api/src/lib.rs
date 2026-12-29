@@ -1,18 +1,23 @@
 //! HTTP surface for Squid-CRM: REST (`/rest`), GraphQL (`/graphql`), auth
 //! (`/auth`) and health (`/healthz`), the Squid-CRM API prefixes.
 
+pub mod assist;
 pub mod auth;
+pub mod automation;
 pub mod crm;
 pub mod current_user;
 pub mod dsr;
 pub mod filtering;
 pub mod graphql;
 pub mod group_by;
+pub mod intake;
+pub mod members;
 pub mod openapi;
 pub(crate) mod outbound;
 pub mod rate_limit;
 pub mod rest;
 pub mod s3;
+pub use automation::run_automation_worker;
 pub use rest::{run_job_worker, run_maintenance_worker, run_webhook_replay_worker};
 pub mod sorting;
 
@@ -45,6 +50,7 @@ pub struct AppState {
     pub tokens: TokenService,
     pub auth_limiter: Arc<crate::rate_limit::AuthRateLimiter>,
     pub storage: Option<s3::S3Storage>,
+    pub assist_limiter: Arc<assist::AssistLimiter>,
 }
 
 impl AppState {
@@ -61,6 +67,7 @@ impl AppState {
             storage,
             tokens,
             auth_limiter: Arc::new(crate::rate_limit::AuthRateLimiter::default()),
+            assist_limiter: Arc::default(),
         }
     }
 
@@ -376,6 +383,10 @@ pub fn app(state: AppState) -> Router {
             post(graphql::graphql_handler).get(graphql::graphql_playground),
         )
         .merge(crm::routes())
+        .merge(members::routes())
+        .merge(automation::routes())
+        .merge(intake::routes())
+        .merge(assist::routes())
         // Custom objects (/rest/<object>[/...]) are served by the fallback.
         // It must be registered before the layers below; axum only wraps
         // routes and fallbacks that already exist when `.layer` is called, so
