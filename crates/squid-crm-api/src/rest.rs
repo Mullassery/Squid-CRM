@@ -4599,82 +4599,120 @@ pub struct GroupByParams {
     pub view_id: Option<String>,
 }
 
-async fn group_by_response(
-    state: &AppState,
-    workspace_id: Uuid,
-    params: &GroupByParams,
-    object_name: &str,
-    allowed: &[&str],
-    mut records: Vec<serde_json::Value>,
-) -> AppResult<Json<serde_json::Value>> {
-    let mut request = crate::group_by::parse_request(
-        params.group_by.as_deref(),
-        params.aggregate.as_deref(),
-        params.include_records_sample,
-        params.order_by_for_records.as_deref(),
-        params.limit,
-        params.offset_for_records,
-        allowed,
-    )?;
-    let date_fields = crate::group_by::date_field_set();
+/// A `groupBy` request, and the records seen so far that belong in its groups.
+struct Grouping {
+    request: crate::group_by::GroupByRequest,
+    filter: Option<filtering::FilterNode>,
+    view_filter: Option<filtering::FilterNode>,
+    date_fields: std::collections::HashSet<&'static str>,
+    records: Vec<serde_json::Value>,
+    failed: Option<serde_json::Error>,
+}
 
-    if let Some(raw) = params.filter.as_deref() {
-        let filter = parse_generic_filter(raw, allowed)?;
-        records
-            .retain(|record| filtering::matches(&filter, &|field| group_by_value(record, field)));
-    }
-
-    if let Some(view_id) = params
-        .view_id
-        .as_deref()
-        .and_then(|id| Uuid::parse_str(id).ok())
-    {
-        if let Some(view) = state
-            .db
-            .get_view(workspace_id, view_id)
-            .await
-            .map_err(AppError::Internal)?
+impl Grouping {
+    async fn new(
+        state: &AppState,
+        workspace_id: Uuid,
+        params: &GroupByParams,
+        allowed: &[&str],
+    ) -> AppResult<Self> {
+        let mut request = crate::group_by::parse_request(
+            params.group_by.as_deref(),
+            params.aggregate.as_deref(),
+            params.include_records_sample,
+            params.order_by_for_records.as_deref(),
+            params.limit,
+            params.offset_for_records,
+            allowed,
+        )?;
+        let filter = params
+            .filter
+            .as_deref()
+            .map(|raw| parse_generic_filter(raw, allowed))
+            .transpose()?;
+        let mut view_filter = None;
+        if let Some(view_id) = params
+            .view_id
+            .as_deref()
+            .and_then(|id| Uuid::parse_str(id).ok())
         {
-            let fields = state
+            if let Some(view) = state
                 .db
-                .list_fields(workspace_id, None)
+                .get_view(workspace_id, view_id)
                 .await
-                .map_err(AppError::Internal)?;
-            let field_names: std::collections::HashMap<Uuid, String> = fields
-                .into_iter()
-                .filter(|field| field.object_metadata_id == view.object_metadata_id)
-                .map(|field| (field.id, field.name))
-                .collect();
-            if let Some(node) = crate::group_by::view_filter_node(&view, &field_names) {
-                records.retain(|record| crate::group_by::matches(&node, record, &date_fields));
-            }
-            if params.order_by_for_records.is_none() {
-                request.order_by_for_records = view
-                    .view_sorts
-                    .iter()
-                    .filter_map(|sort| {
-                        let name = field_names.get(&sort.field_metadata_id)?;
-                        let field = match &sort.sub_field_name {
-                            Some(sub_field) => format!("{name}.{sub_field}"),
-                            None => name.clone(),
-                        };
-                        Some(crate::group_by::SortTerm {
-                            field,
-                            descending: sort.direction == squid_crm_core::ViewSortDirection::Desc,
-                            nulls_first: false,
-                        })
-                    })
+                .map_err(AppError::Internal)?
+            {
+                let fields = state
+                    .db
+                    .list_fields(workspace_id, None)
+                    .await
+                    .map_err(AppError::Internal)?;
+                let field_names: std::collections::HashMap<Uuid, String> = fields
+                    .into_iter()
+                    .filter(|field| field.object_metadata_id == view.object_metadata_id)
+                    .map(|field| (field.id, field.name))
                     .collect();
+                view_filter = crate::group_by::view_filter_node(&view, &field_names);
+                if params.order_by_for_records.is_none() {
+                    request.order_by_for_records = view
+                        .view_sorts
+                        .iter()
+                        .filter_map(|sort| {
+                            let name = field_names.get(&sort.field_metadata_id)?;
+                            let field = match &sort.sub_field_name {
+                                Some(sub_field) => format!("{name}.{sub_field}"),
+                                None => name.clone(),
+                            };
+                            Some(crate::group_by::SortTerm {
+                                field,
+                                descending: sort.direction
+                                    == squid_crm_core::ViewSortDirection::Desc,
+                                nulls_first: false,
+                            })
+                        })
+                        .collect();
+                }
             }
         }
+        Ok(Self {
+            request,
+            filter,
+            view_filter,
+            date_fields: crate::group_by::date_field_set(),
+            records: Vec::new(),
+            failed: None,
+        })
     }
-    let _ = object_name;
 
-    Ok(Json(serde_json::Value::Array(crate::group_by::execute(
-        &records,
-        &request,
-        &date_fields,
-    )?)))
+    fn add(&mut self, record: &impl serde::Serialize) {
+        let record = match serde_json::to_value(record) {
+            Ok(record) => record,
+            Err(error) => {
+                self.failed = Some(error);
+                return;
+            }
+        };
+        let wanted = self.filter.as_ref().is_none_or(|filter| {
+            filtering::matches(filter, &|field| group_by_value(&record, field))
+        }) && self
+            .view_filter
+            .as_ref()
+            .is_none_or(|filter| crate::group_by::matches(filter, &record, &self.date_fields));
+        if wanted {
+            self.records.push(self.request.needed(record));
+        }
+    }
+
+    fn finish(self) -> AppResult<Json<serde_json::Value>> {
+        if let Some(error) = self.failed {
+            return Err(AppError::Internal(error.into()));
+        }
+        Ok(Json(serde_json::Value::Array(crate::group_by::execute(
+            self.records,
+            &self.request,
+            &self.date_fields,
+        )?)))
+    }
 }
 
 fn group_by_value(record: &serde_json::Value, field: &str) -> Option<crate::sorting::SortValue> {
@@ -4692,50 +4730,20 @@ fn group_by_value(record: &serde_json::Value, field: &str) -> Option<crate::sort
     }
 }
 
-fn to_group_records<T: serde::Serialize>(records: &[T]) -> AppResult<Vec<serde_json::Value>> {
-    records
-        .iter()
-        .map(|record| {
-            serde_json::to_value(record).map_err(|error| AppError::Internal(anyhow::anyhow!(error)))
-        })
-        .collect()
-}
-
-async fn all_people(state: &AppState, workspace_id: Uuid) -> AppResult<Vec<serde_json::Value>> {
-    let mut records = Vec::new();
-    let mut offset = 0;
-    loop {
-        let page = state
-            .db
-            .list_persons_page(workspace_id, 1000, offset, None, None, &[], None)
-            .await
-            .map_err(AppError::Internal)?;
-        let count = page.persons.len();
-        records.extend(to_group_records(&page.persons)?);
-        if !page.has_next_page || count == 0 {
-            break;
-        }
-        offset += count as i64;
-    }
-    Ok(records)
-}
-
 pub async fn group_by_people(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(params): Query<GroupByParams>,
 ) -> AppResult<Json<serde_json::Value>> {
     let auth = require_capability(&state, &headers, Capability::Read).await?;
-    let records = all_people(&state, auth.workspace_id).await?;
-    group_by_response(
-        &state,
-        auth.workspace_id,
-        &params,
-        "person",
-        GROUP_PERSON_FIELDS,
-        records,
-    )
-    .await
+    let mut grouping =
+        Grouping::new(&state, auth.workspace_id, &params, GROUP_PERSON_FIELDS).await?;
+    state
+        .db
+        .export_people(auth.workspace_id, None, |record| grouping.add(&record))
+        .await
+        .map_err(AppError::Internal)?;
+    grouping.finish()
 }
 
 pub async fn group_by_companies(
@@ -4744,21 +4752,14 @@ pub async fn group_by_companies(
     Query(params): Query<GroupByParams>,
 ) -> AppResult<Json<serde_json::Value>> {
     let auth = require_capability(&state, &headers, Capability::Read).await?;
-    let (companies, _) = state
+    let mut grouping =
+        Grouping::new(&state, auth.workspace_id, &params, GROUP_COMPANY_FIELDS).await?;
+    state
         .db
-        .list_companies(auth.workspace_id, 10_000, 0)
+        .export_companies(auth.workspace_id, |record| grouping.add(&record))
         .await
         .map_err(AppError::Internal)?;
-    let records = to_group_records(&companies)?;
-    group_by_response(
-        &state,
-        auth.workspace_id,
-        &params,
-        "company",
-        GROUP_COMPANY_FIELDS,
-        records,
-    )
-    .await
+    grouping.finish()
 }
 
 pub async fn group_by_opportunities(
@@ -4767,21 +4768,14 @@ pub async fn group_by_opportunities(
     Query(params): Query<GroupByParams>,
 ) -> AppResult<Json<serde_json::Value>> {
     let auth = require_capability(&state, &headers, Capability::Read).await?;
-    let (opportunities, _) = state
+    let mut grouping =
+        Grouping::new(&state, auth.workspace_id, &params, GROUP_OPPORTUNITY_FIELDS).await?;
+    state
         .db
-        .list_opportunities(auth.workspace_id, 10_000, 0)
+        .export_opportunities(auth.workspace_id, |record| grouping.add(&record))
         .await
         .map_err(AppError::Internal)?;
-    let records = to_group_records(&opportunities)?;
-    group_by_response(
-        &state,
-        auth.workspace_id,
-        &params,
-        "opportunity",
-        GROUP_OPPORTUNITY_FIELDS,
-        records,
-    )
-    .await
+    grouping.finish()
 }
 
 pub async fn group_by_tasks(
@@ -4790,21 +4784,13 @@ pub async fn group_by_tasks(
     Query(params): Query<GroupByParams>,
 ) -> AppResult<Json<serde_json::Value>> {
     let auth = require_capability(&state, &headers, Capability::Read).await?;
-    let (tasks, _) = state
+    let mut grouping = Grouping::new(&state, auth.workspace_id, &params, GROUP_TASK_FIELDS).await?;
+    state
         .db
-        .list_tasks(auth.workspace_id, 10_000, 0)
+        .export_tasks(auth.workspace_id, |record| grouping.add(&record))
         .await
         .map_err(AppError::Internal)?;
-    let records = to_group_records(&tasks)?;
-    group_by_response(
-        &state,
-        auth.workspace_id,
-        &params,
-        "task",
-        GROUP_TASK_FIELDS,
-        records,
-    )
-    .await
+    grouping.finish()
 }
 
 pub async fn group_by_notes(
@@ -4813,21 +4799,13 @@ pub async fn group_by_notes(
     Query(params): Query<GroupByParams>,
 ) -> AppResult<Json<serde_json::Value>> {
     let auth = require_capability(&state, &headers, Capability::Read).await?;
-    let (notes, _) = state
+    let mut grouping = Grouping::new(&state, auth.workspace_id, &params, GROUP_NOTE_FIELDS).await?;
+    state
         .db
-        .list_notes(auth.workspace_id, 10_000, 0)
+        .export_notes(auth.workspace_id, |record| grouping.add(&record))
         .await
         .map_err(AppError::Internal)?;
-    let records = to_group_records(&notes)?;
-    group_by_response(
-        &state,
-        auth.workspace_id,
-        &params,
-        "note",
-        GROUP_NOTE_FIELDS,
-        records,
-    )
-    .await
+    grouping.finish()
 }
 
 pub async fn group_by_task_targets(
@@ -4836,21 +4814,17 @@ pub async fn group_by_task_targets(
     Query(params): Query<GroupByParams>,
 ) -> AppResult<Json<serde_json::Value>> {
     let auth = require_capability(&state, &headers, Capability::Read).await?;
+    let mut grouping =
+        Grouping::new(&state, auth.workspace_id, &params, GROUP_TASK_TARGET_FIELDS).await?;
     let targets = state
         .db
         .list_task_targets(auth.workspace_id, None, None, None, None)
         .await
         .map_err(AppError::Internal)?;
-    let records = to_group_records(&targets)?;
-    group_by_response(
-        &state,
-        auth.workspace_id,
-        &params,
-        "taskTarget",
-        GROUP_TASK_TARGET_FIELDS,
-        records,
-    )
-    .await
+    for target in &targets {
+        grouping.add(target);
+    }
+    grouping.finish()
 }
 
 pub async fn group_by_note_targets(
@@ -4859,21 +4833,17 @@ pub async fn group_by_note_targets(
     Query(params): Query<GroupByParams>,
 ) -> AppResult<Json<serde_json::Value>> {
     let auth = require_capability(&state, &headers, Capability::Read).await?;
+    let mut grouping =
+        Grouping::new(&state, auth.workspace_id, &params, GROUP_NOTE_TARGET_FIELDS).await?;
     let targets = state
         .db
         .list_note_targets(auth.workspace_id, None, None, None, None)
         .await
         .map_err(AppError::Internal)?;
-    let records = to_group_records(&targets)?;
-    group_by_response(
-        &state,
-        auth.workspace_id,
-        &params,
-        "noteTarget",
-        GROUP_NOTE_TARGET_FIELDS,
-        records,
-    )
-    .await
+    for target in &targets {
+        grouping.add(target);
+    }
+    grouping.finish()
 }
 
 #[cfg(test)]

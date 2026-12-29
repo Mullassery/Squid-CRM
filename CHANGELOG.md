@@ -25,6 +25,8 @@ The first start adds an index to each workspace's companies
   other `/rest/{resource}/export` routes and audience exports at 10,000 records,
   without saying so. `/rest/crm/export` refused more than 10,000, and could
   repeat or skip a record that changed meanwhile.
+- `/rest/{resource}/groupBy` counts every company, opportunity, task and note. It
+  stopped at 10,000, so totals were too low.
 - Reading a list waited for every open change to the same table.
 - A GraphQL opportunity filter on the contact's company was ignored inside
   `and`, `or` or `not`.

@@ -2,8 +2,8 @@
 //!
 //! The captured API returns a bare array (no `data` envelope), aggregates as
 //! strings, and maps empty group values to `null`. This module evaluates the
-//! group-by request in memory over the same record set used by the list
-//! endpoints; `viewId` filters are compiled into the shared generic filter AST.
+//! group-by request in memory over every record of the object, keeping only the
+//! fields it needs; `viewId` filters are compiled into the shared generic filter AST.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -84,6 +84,48 @@ pub struct SortTerm {
     pub field: String,
     pub descending: bool,
     pub nulls_first: bool,
+}
+
+impl GroupByRequest {
+    /// The part of a record `execute` looks at: all of it for a sample, or
+    /// else the fields that are grouped by and aggregated.
+    pub fn needed(&self, record: Value) -> Value {
+        if self.include_records_sample {
+            return record;
+        }
+        let mut part = Value::Object(serde_json::Map::new());
+        for dimension in &self.dimensions {
+            copy_path(&record, &mut part, &dimension.path());
+        }
+        for aggregate in &self.aggregates {
+            copy_path(&record, &mut part, &aggregate.field);
+        }
+        part
+    }
+}
+
+impl GroupDimension {
+    fn path(&self) -> String {
+        match &self.sub_field {
+            Some(sub_field) => format!("{}.{}", self.field, sub_field),
+            None => self.field.clone(),
+        }
+    }
+}
+
+/// Copy a field where the record has it; a missing one stays missing.
+fn copy_path(from: &Value, to: &mut Value, path: &str) {
+    let Some(value) = path_value(from, path) else {
+        return;
+    };
+    let mut target = to;
+    for part in path.split('.') {
+        if !target.is_object() {
+            *target = Value::Object(serde_json::Map::new());
+        }
+        target = &mut target[part];
+    }
+    *target = value.clone();
 }
 
 impl SortTerm {
@@ -575,27 +617,24 @@ fn is_empty(value: &Value) -> bool {
 }
 
 pub fn execute(
-    records: &[Value],
+    records: Vec<Value>,
     request: &GroupByRequest,
     date_fields: &HashSet<&str>,
 ) -> AppResult<Vec<Value>> {
-    let mut groups: BTreeMap<Vec<GroupKey>, Vec<&Value>> = BTreeMap::new();
+    let mut groups: BTreeMap<Vec<GroupKey>, Vec<Value>> = BTreeMap::new();
     for record in records {
         let mut key = Vec::with_capacity(request.dimensions.len());
         for dimension in &request.dimensions {
-            key.push(group_key(record, dimension)?);
+            key.push(group_key(&record, dimension)?);
         }
         groups.entry(key).or_default().push(record);
     }
 
     let mut output = Vec::new();
-    for (key, mut members) in groups {
+    for (key, mut members) in groups.into_iter().take(request.limit) {
         if request.include_records_sample {
             sort_records(&mut members, &request.order_by_for_records, date_fields);
-            members = members
-                .into_iter()
-                .skip(request.offset_for_records)
-                .collect();
+            members.drain(..request.offset_for_records.min(members.len()));
         }
         let mut group = serde_json::Map::new();
         for aggregate in &request.aggregates {
@@ -609,14 +648,10 @@ pub fn execute(
             Value::Array(key.into_iter().map(GroupKey::into_json).collect()),
         );
         if request.include_records_sample {
-            group.insert(
-                "records".to_string(),
-                Value::Array(members.into_iter().cloned().collect()),
-            );
+            group.insert("records".to_string(), Value::Array(members));
         }
         output.push(Value::Object(group));
     }
-    output.truncate(request.limit);
     Ok(output)
 }
 
@@ -636,11 +671,7 @@ impl GroupKey {
 }
 
 fn group_key(record: &Value, dimension: &GroupDimension) -> AppResult<GroupKey> {
-    let path = match &dimension.sub_field {
-        Some(sub_field) => format!("{}.{}", dimension.field, sub_field),
-        None => dimension.field.clone(),
-    };
-    let value = path_value(record, &path);
+    let value = path_value(record, &dimension.path());
     if let Some(date) = &dimension.date {
         let Some(Value::String(raw)) = value else {
             return Ok(GroupKey::Null);
@@ -688,7 +719,7 @@ fn format_date(value: chrono::DateTime<Utc>, grouping: &DateGrouping) -> String 
 
 fn aggregate_value(
     aggregate: &Aggregate,
-    records: &[&Value],
+    records: &[Value],
     date_fields: &HashSet<&str>,
 ) -> String {
     let values: Vec<&Value> = records
@@ -781,7 +812,7 @@ fn scalar_text(value: &Value) -> String {
     }
 }
 
-fn sort_records(records: &mut [&Value], terms: &[SortTerm], date_fields: &HashSet<&str>) {
+fn sort_records(records: &mut [Value], terms: &[SortTerm], date_fields: &HashSet<&str>) {
     if terms.is_empty() {
         return;
     }
@@ -901,11 +932,34 @@ mod tests {
             &fields(),
         )
         .unwrap();
-        let output = execute(&records, &request, &date_field_set()).unwrap();
+        let output = execute(records, &request, &date_field_set()).unwrap();
         assert_eq!(output[0]["groupByDimensionValues"], json!(["Engineer"]));
         assert_eq!(output[1]["groupByDimensionValues"], json!([null]));
         assert_eq!(output[1]["countNotEmptyId"], "1");
         assert_eq!(output[1]["countEmptyJobTitle"], "1");
+    }
+
+    #[test]
+    fn needs_only_the_fields_it_groups_and_aggregates() {
+        let record = json!({"id": "1", "jobTitle": null,
+            "name": {"firstName": "A", "lastName": "B"}, "emails": {}});
+        let request = |sample| {
+            parse_request(
+                Some(r#"[{"name":{"firstName":true}},{"jobTitle":true}]"#),
+                Some(r#"["countEmptyEmails.primaryEmail"]"#),
+                Some(sample),
+                None,
+                None,
+                None,
+                &fields(),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            request(false).needed(record.clone()),
+            json!({"name": {"firstName": "A"}, "jobTitle": null})
+        );
+        assert_eq!(request(true).needed(record.clone()), record);
     }
 
     #[test]

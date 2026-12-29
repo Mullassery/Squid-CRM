@@ -3471,6 +3471,59 @@ async fn exports_of_nothing_still_check_their_columns() {
     assert_eq!(export.status, StatusCode::BAD_REQUEST);
 }
 
+// ----- groupBy --------------------------------------------------------------------
+
+#[tokio::test]
+async fn groups_count_every_record_past_ten_thousand() {
+    let crm = Crm::new().await;
+    // The last 50 sort after the first 10,000 in every list.
+    for (table, column, rest) in [
+        ("person", "name_first", "created_at"),
+        ("company", "name", "created_at"),
+        ("opportunity", "name", "created_at"),
+        ("task", "title", "position"),
+        ("note", "title", "position"),
+    ] {
+        let rest_value = if rest == "position" {
+            "n"
+        } else {
+            "now() + n * interval '1 ms'"
+        };
+        crm.sql(&format!(
+            "INSERT INTO {{s}}.{table} ({column}, {rest}, created_by, updated_by)
+             SELECT CASE WHEN n > 10000 THEN 'z' ELSE 'a' END, {rest_value}, '{{}}', '{{}}'
+               FROM generate_series(1, 10050) n"
+        ))
+        .await;
+    }
+    for (resource, field, by) in [
+        ("people", "name.firstName", r#"{"name":{"firstName":true}}"#),
+        ("companies", "name", r#"{"name":true}"#),
+        ("opportunities", "name", r#"{"name":true}"#),
+        ("tasks", "title", r#"{"title":true}"#),
+        ("notes", "title", r#"{"title":true}"#),
+    ] {
+        let path = |more: &str| {
+            let by = by
+                .replace('{', "%7B")
+                .replace('}', "%7D")
+                .replace('"', "%22");
+            format!(
+                "/rest/{resource}/groupBy?group_by=%5B{by}%5D&aggregate=%5B%22countNotEmptyId%22%5D{more}"
+            )
+        };
+        let groups = crm.get(&path("")).await.ok();
+        assert_eq!(
+            groups[0]["countNotEmptyId"], "10000",
+            "{resource}: {groups}"
+        );
+        assert_eq!(groups[1]["countNotEmptyId"], "50", "{resource}: {groups}");
+        let only = crm.get(&path(&format!("&filter={field}[eq]:z"))).await.ok();
+        assert_eq!(only.as_array().unwrap().len(), 1, "{resource}");
+        assert_eq!(only[0]["countNotEmptyId"], "50", "{resource}");
+    }
+}
+
 // ----- the assistant --------------------------------------------------------------
 
 /// A stand-in for a provider: gives `reply` and keeps what it was asked.

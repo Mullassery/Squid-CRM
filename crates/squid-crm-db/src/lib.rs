@@ -3899,34 +3899,6 @@ impl Db {
         Ok(row.as_ref().map(row_to_opportunity))
     }
 
-    pub async fn list_opportunities(
-        &self,
-        workspace_id: Uuid,
-        limit: i64,
-        offset: i64,
-    ) -> anyhow::Result<(Vec<Opportunity>, i64)> {
-        self.ensure_workspace_opportunity_table(workspace_id)
-            .await?;
-        let schema = Self::workspace_schema_name(workspace_id);
-        assert_valid_schema(&schema)?;
-        let total: i64 = sqlx::query_scalar(&format!(
-            "SELECT count(*) FROM {schema}.opportunity WHERE deleted_at IS NULL"
-        ))
-        .fetch_one(&self.pool)
-        .await?;
-        let rows = sqlx::query(&format!(
-            "SELECT {OPPORTUNITY_SELECT} FROM {schema}.opportunity
-             WHERE deleted_at IS NULL
-             ORDER BY name NULLS LAST, created_at ASC
-             LIMIT $1 OFFSET $2"
-        ))
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok((rows.iter().map(row_to_opportunity).collect(), total))
-    }
-
     async fn seed_standard_object(
         &self,
         workspace_id: Uuid,
@@ -4319,33 +4291,6 @@ impl Db {
         Ok(row.as_ref().map(row_to_task))
     }
 
-    pub async fn list_tasks(
-        &self,
-        workspace_id: Uuid,
-        limit: i64,
-        offset: i64,
-    ) -> anyhow::Result<(Vec<Task>, i64)> {
-        self.ensure_workspace_task_table(workspace_id).await?;
-        let schema = Self::workspace_schema_name(workspace_id);
-        assert_valid_schema(&schema)?;
-        let total: i64 = sqlx::query_scalar(&format!(
-            "SELECT count(*) FROM {schema}.task WHERE deleted_at IS NULL"
-        ))
-        .fetch_one(&self.pool)
-        .await?;
-        let rows = sqlx::query(&format!(
-            "SELECT {TASK_SELECT} FROM {schema}.task
-             WHERE deleted_at IS NULL
-             ORDER BY position ASC, created_at ASC
-             LIMIT $1 OFFSET $2"
-        ))
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok((rows.iter().map(row_to_task).collect(), total))
-    }
-
     pub async fn ensure_workspace_task_table(&self, workspace_id: Uuid) -> anyhow::Result<()> {
         self.ensure_table(workspace_id, "task", WORKSPACE_TASK_SQL)
             .await
@@ -4487,33 +4432,6 @@ impl Db {
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.as_ref().map(row_to_note))
-    }
-
-    pub async fn list_notes(
-        &self,
-        workspace_id: Uuid,
-        limit: i64,
-        offset: i64,
-    ) -> anyhow::Result<(Vec<Note>, i64)> {
-        self.ensure_workspace_note_table(workspace_id).await?;
-        let schema = Self::workspace_schema_name(workspace_id);
-        assert_valid_schema(&schema)?;
-        let total: i64 = sqlx::query_scalar(&format!(
-            "SELECT count(*) FROM {schema}.note WHERE deleted_at IS NULL"
-        ))
-        .fetch_one(&self.pool)
-        .await?;
-        let rows = sqlx::query(&format!(
-            "SELECT {NOTE_SELECT} FROM {schema}.note
-             WHERE deleted_at IS NULL
-             ORDER BY position ASC, created_at ASC
-             LIMIT $1 OFFSET $2"
-        ))
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok((rows.iter().map(row_to_note).collect(), total))
     }
 
     pub async fn ensure_workspace_note_table(&self, workspace_id: Uuid) -> anyhow::Result<()> {
@@ -5073,33 +4991,6 @@ impl Db {
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.as_ref().map(row_to_company))
-    }
-
-    pub async fn list_companies(
-        &self,
-        workspace_id: Uuid,
-        limit: i64,
-        offset: i64,
-    ) -> anyhow::Result<(Vec<Company>, i64)> {
-        self.ensure_workspace_company_table(workspace_id).await?;
-        let schema = Self::workspace_schema_name(workspace_id);
-        assert_valid_schema(&schema)?;
-        let total: i64 = sqlx::query_scalar(&format!(
-            "SELECT count(*) FROM {schema}.company WHERE deleted_at IS NULL"
-        ))
-        .fetch_one(&self.pool)
-        .await?;
-        let rows = sqlx::query(&format!(
-            "SELECT {COMPANY_SELECT} FROM {schema}.company
-             WHERE deleted_at IS NULL
-             ORDER BY name NULLS LAST, created_at ASC
-             LIMIT $1 OFFSET $2"
-        ))
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok((rows.iter().map(row_to_company).collect(), total))
     }
 
     pub async fn list_views(
