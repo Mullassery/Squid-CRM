@@ -40,6 +40,7 @@ pub(crate) fn app_error(error: anyhow::Error) -> AppError {
         Ok(CrmError::NotFound(message)) => AppError::NotFound(message),
         Ok(CrmError::Conflict(message)) => AppError::Conflict(message),
         Ok(CrmError::Forbidden(message)) => AppError::Forbidden(message),
+        Ok(CrmError::Busy(message)) => AppError::TooManyRequests(message),
         Ok(missing @ CrmError::MissingFields(_)) => AppError::Conflict(missing.to_string()),
         Err(error) => AppError::Internal(error),
     }

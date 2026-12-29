@@ -16,8 +16,8 @@ export function proxy(request: NextRequest) {
     );
   }
 
-  // Signed in or not: the invitation may be for someone else.
-  if (pathname === "/invite") {
+  // Signed in or not: the invitation may be for someone else, and web forms are public.
+  if (pathname === "/invite" || pathname.startsWith("/f/")) {
     return NextResponse.next();
   }
 
@@ -35,5 +35,5 @@ export function proxy(request: NextRequest) {
 }
 
 export const config = {
-  matcher: ["/((?!api|_next/static|_next/image|favicon.ico).*)"],
+  matcher: ["/((?!api|_next/static|_next/image|favicon.ico|manifest.webmanifest|icon|apple-icon).*)"],
 };

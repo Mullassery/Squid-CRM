@@ -60,6 +60,9 @@ User access tokens are not stored in the browser. Sessions are cookie-based.
 | `/settings/api-keys` | API-key creation, token generation and revocation |
 | `/settings/webhooks` | Webhook CRUD and delivery replay |
 | `/settings/pipelines` | Pipelines, stages, probabilities and required fields |
+| `/settings/automations`, `/settings/lead-scoring` | Rules and their runs; scoring rules |
+| `/settings/forms`, `/settings/channels` | Web forms; phone and messaging providers |
+| `/f/[id]` | A web form as visitors see it, without signing in |
 | `/settings/metadata` | Objects, fields and indexes |
 | `/settings/views` | Saved views and field visibility |
 | `/settings/data` | Custom-object overview |
@@ -97,6 +100,8 @@ catalogue, so a new custom field needs no change here.
 - `records-view.tsx`, `filter-builder.tsx`, `import-dialog.tsx`: lists.
 - `record-workspace.tsx`, `record-panels.tsx`, `timeline.tsx`,
   `convert-dialog.tsx`, `stage-dialog.tsx`: the record page.
+- `lead-panels.tsx`, `assist.tsx`: score, deadline and consent; AI summary and
+  filter, shown only if the server has a provider.
 - `fields.tsx`, `record-dialog.tsx`: show and edit a value of any kind.
 - `charts.tsx`: bar charts with a table view.
 - `ui.tsx`: buttons, badges, dialogs, drawers, alerts and empty states. Dialogs

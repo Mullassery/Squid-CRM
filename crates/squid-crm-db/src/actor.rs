@@ -16,11 +16,29 @@ use uuid::Uuid;
 
 tokio::task_local! {
     static ACTOR: Arc<Mutex<Option<Value>>>;
+    /// Automation rules that led to the current change, as a uuid[] literal.
+    static CHAIN: String;
 }
 
 /// Run `future` with an (initially unknown) actor.
 pub async fn scope<F: Future>(future: F) -> F::Output {
     ACTOR.scope(Arc::new(Mutex::new(None)), future).await
+}
+
+/// Run `future` as an automation rule. `chain` names the rules that led here,
+/// this one included, so that rules cannot set each other off without end.
+pub(crate) async fn automation<F: Future>(
+    actor: Option<Value>,
+    chain: &[Uuid],
+    future: F,
+) -> F::Output {
+    let ids: Vec<String> = chain.iter().map(Uuid::to_string).collect();
+    CHAIN
+        .scope(
+            format!("{{{}}}", ids.join(",")),
+            ACTOR.scope(Arc::new(Mutex::new(actor)), future),
+        )
+        .await
 }
 
 /// Record the authenticated caller. Does nothing outside a scope.
@@ -42,9 +60,13 @@ pub(crate) async fn apply(conn: &mut PgConnection) -> sqlx::Result<()> {
     let Ok(actor) = ACTOR.try_with(|cell| cell.lock().ok().and_then(|cell| cell.clone())) else {
         return Ok(());
     };
-    sqlx::query("SELECT set_config('squid.actor', $1, false)")
-        .bind(actor.map(|actor| actor.to_string()).unwrap_or_default())
-        .execute(conn)
-        .await?;
+    let chain = CHAIN.try_with(String::clone).unwrap_or_default();
+    sqlx::query(
+        "SELECT set_config('squid.actor', $1, false), set_config('squid.automation', $2, false)",
+    )
+    .bind(actor.map(|actor| actor.to_string()).unwrap_or_default())
+    .bind(chain)
+    .execute(conn)
+    .await?;
     Ok(())
 }

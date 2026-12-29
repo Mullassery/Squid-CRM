@@ -1447,3 +1447,12 @@ a.cell-title:hover { color: var(--accent); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
 }
+
+/* Public web forms */
+.web-form-intro { white-space: pre-line; }
+.web-form-consent { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; }
+.web-form-consent input { margin-top: 3px; }
+.web-form-trap { position: absolute; left: -9999px; width: 1px; height: 1px; overflow: hidden; }
+
+/* In a column the row's share of the width would become height. */
+.stack > .compact-field, .choices > .compact-field { flex: none; }

@@ -138,7 +138,94 @@ export interface BoardStage extends Omit<Stage, "position"> {
 export interface CrmConfig {
   leads: boolean;
   memberId: string | null;
-  can: Record<"read" | "update" | "archive" | "destroy" | "shareViews" | "configure", boolean>;
+  /** Set if the server has a language model to ask. */
+  assist?: { model: string; host: string | null } | null;
+  can: Record<"read" | "update" | "archive" | "destroy" | "shareViews" | "configure" | "automate" | "connect", boolean>;
+}
+
+export type RuleTrigger =
+  | { type: "created" }
+  | { type: "updated"; fields?: string[] }
+  | { type: "stageChanged"; stageId?: string | null }
+  | { type: "activityLogged"; kinds?: string[] }
+  | { type: "responseOverdue" }
+  | { type: "schedule"; every: "hour" | "day"; at?: string | null; timeZone?: string | null; repeatAfterDays?: number | null };
+export type RuleAction =
+  | { type: "assign"; members: string[]; strategy: "roundRobin" | "leastLoaded"; reassign?: boolean; respondWithinMinutes?: number | null }
+  | { type: "updateFields"; values: JsonObject }
+  | { type: "createTask"; title: string; body?: string | null; dueInDays?: number | null; priority?: string | null; assigneeId?: string | null }
+  | { type: "moveStage"; stageId: string }
+  | { type: "sendWebhook"; webhookId: string };
+export interface Automation {
+  id: string;
+  name: string;
+  object: string;
+  trigger: RuleTrigger;
+  filter: Filter | null;
+  actions: RuleAction[];
+  enabled: boolean;
+  stopAfter: boolean;
+  succeeded: number;
+  failed: number;
+  lastRunAt: string | null;
+}
+export interface AutomationRun {
+  id: string;
+  object: string;
+  recordId: string;
+  recordTitle: string | null;
+  state: string;
+  lastError: string | null;
+  createdAt: string;
+}
+export interface ScoreRule {
+  name: string;
+  points: number;
+  filter: Filter;
+}
+export interface LeadForm {
+  id?: string;
+  name: string;
+  title: string;
+  intro: string | null;
+  fields: { key: string; label: string; required?: boolean }[];
+  consentText: string | null;
+  consentRequired: boolean;
+  consentPurposes: string[];
+  privacyUrl: string | null;
+  successMessage: string;
+  leadSource: string | null;
+  enabled: boolean;
+  submissions?: number;
+  lastSubmissionAt?: string | null;
+  createdAt?: string;
+  updatedAt?: string;
+}
+export interface FormConsent {
+  at: string;
+  formId: string;
+  formName: string | null;
+  given: boolean;
+  text: string | null;
+  purposes: string[];
+}
+export interface Channel {
+  id: string;
+  name: string;
+  kind: "CALL" | "MESSAGE";
+  mapping: Record<string, string>;
+  createLeads: boolean;
+  enabled: boolean;
+  received: number;
+  unmatched: number;
+  lastEventAt: string | null;
+  lastError: string | null;
+}
+export interface ChannelPreset {
+  name: string;
+  kind: Channel["kind"];
+  mapping: Record<string, string>;
+  recordingUrl?: string;
 }
 
 export interface MissingField {
@@ -170,7 +257,7 @@ export const OBJECTS: ObjectInfo[] = [
   {
     object: "lead", path: "leads", label: "Lead", labelPlural: "Leads", icon: "spark",
     description: "Enquiries that are not yet qualified. Convert one to create the person, company and deal.",
-    columns: ["email", "companyName", "status", "leadSource", "ownerId", "lastActivityAt", "createdAt"],
+    columns: ["email", "companyName", "status", "leadSource", "score", "ownerId", "lastActivityAt", "createdAt"],
   },
   {
     object: "person", path: "people", label: "Person", labelPlural: "People", icon: "users",
@@ -273,6 +360,28 @@ export const crm = {
   report: <T>(name: string, query: Record<string, string | undefined>) =>
     api.get<T>(`/rest/crm/reports/${name}`, { ...query, timeZone: timeZone() }),
   dashboard: <T>(mine: boolean) => api.get<T>("/rest/crm/dashboard", { mine, timeZone: timeZone() }),
+  automations: () => api.get<{ rules: Automation[]; webhooks: { id: string; host: string | null; description: string | null }[] }>("/rest/crm/automations"),
+  saveAutomation: (rule: JsonObject, id?: string) =>
+    id ? api.put<Automation>(`/rest/crm/automations/${id}`, rule) : api.post<Automation>("/rest/crm/automations", rule),
+  deleteAutomation: (id: string) => api.delete(`/rest/crm/automations/${id}`),
+  orderAutomations: (ids: string[]) => api.post("/rest/crm/automations/order", { ids }),
+  automationRuns: async (ruleId: string) => (await api.get<{ runs: AutomationRun[] }>("/rest/crm/automations/runs", { ruleId })).runs,
+  leadScoring: async () => (await api.get<{ rules: ScoreRule[] }>("/rest/crm/lead-scoring")).rules,
+  setLeadScoring: (rules: ScoreRule[]) => api.put<{ changed: number }>("/rest/crm/lead-scoring", json({ rules })),
+  leadScore: (id: string) => api.get<{ score: number | null; reasons: { name: string; points: number }[] }>(`/rest/crm/leads/${id}/score`),
+  forms: () => api.get<{ forms: LeadForm[]; fields: string[]; purposes: string[] }>("/rest/crm/forms"),
+  saveForm: (form: JsonObject, id?: string) => (id ? api.put<{ id: string }>(`/rest/crm/forms/${id}`, form) : api.post<{ id: string }>("/rest/crm/forms", form)),
+  deleteForm: (id: string) => api.delete(`/rest/crm/forms/${id}`),
+  formConsents: async (object: string, id: string) => (await api.get<{ consents: FormConsent[] }>(`/rest/crm/consents/${object}/${id}`)).consents,
+  channels: () => api.get<{ channels: Channel[]; fields: string[]; presets: ChannelPreset[] }>("/rest/crm/channels"),
+  saveChannel: (channel: JsonObject, id?: string) =>
+    id ? api.put<{ channel: Channel; token?: string }>(`/rest/crm/channels/${id}`, channel) : api.post<{ channel: Channel; token?: string }>("/rest/crm/channels", channel),
+  rotateChannel: (id: string) => api.post<{ token: string }>(`/rest/crm/channels/${id}/token`, {}),
+  deleteChannel: (id: string) => api.delete(`/rest/crm/channels/${id}`),
+  summarize: (object: string, id: string) =>
+    api.post<{ summary: string; nextStep: string; suggestions: string[] }>(`/rest/crm/assist/record/${object}/${id}`, {}),
+  draftFilter: (object: string, text: string) =>
+    api.post<{ filter: Filter; total: number; unclear: string }>(`/rest/crm/assist/filter/${object}`, { text }),
   async exportCsv(object: string, query: ViewDefinition) {
     const response = await fetch(apiUrl(`/rest/crm/export/${object}`), {
       method: "POST",

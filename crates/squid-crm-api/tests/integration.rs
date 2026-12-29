@@ -45,6 +45,7 @@ async fn test_app_with_s3(s3: Option<S3Config>) -> Router {
         s3,
         http_job_allow_private: true,
         http_job_allowed_hosts: Vec::new(),
+        ai: None,
     };
 
     app(AppState::new(db, config))

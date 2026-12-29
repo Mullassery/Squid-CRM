@@ -157,6 +157,7 @@ async fn handle(
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
     let leads = db.dsr_find_leads(workspace_id, &people, &extra).await?;
+    let subjects: Vec<Uuid> = people.iter().chain(&leads).copied().collect();
     let n = people.len();
     let answer = match task.request_type.as_str() {
         "erasure" => {
@@ -175,9 +176,9 @@ async fn handle(
             data["leads"] = db.dsr_export_leads(workspace_id, &leads).await?;
             json!({"outcome": "done", "data": data})
         }
-        _ if people.is_empty() => json!({"outcome": "not_found"}),
+        _ if people.is_empty() && leads.is_empty() => json!({"outcome": "not_found"}),
         "rectification" => match db
-            .dsr_rectify(workspace_id, &people, &task.rectification)
+            .dsr_rectify(workspace_id, &people, &leads, &task.rectification)
             .await?
         {
             Ok(count) if count > 0 => {
@@ -189,7 +190,7 @@ async fn handle(
         "restriction" => {
             db.dsr_restrict(
                 workspace_id,
-                &people,
+                &subjects,
                 &["all".to_string()],
                 &task.request_id,
             )
@@ -202,12 +203,19 @@ async fn handle(
             } else {
                 task.scope.clone()
             };
-            db.dsr_restrict(workspace_id, &people, &scope, &task.request_id)
+            db.dsr_restrict(workspace_id, &subjects, &scope, &task.request_id)
                 .await?;
             json!({"outcome": "done", "detail": format!("objection:{}", scope.join("+"))})
         }
+        // A score only orders leads for the sales team, but it is profiling:
+        // answer with what it is made of.
         "automated_decision_review" => {
-            json!({"outcome": "not_found", "detail": "no_automated_decisions"})
+            let scores = db.dsr_lead_scores(workspace_id, &leads).await?;
+            if scores.is_empty() {
+                json!({"outcome": "not_found", "detail": "no_automated_decisions"})
+            } else {
+                json!({"outcome": "done", "detail": "lead_scoring", "data": {"lead_scores": scores}})
+            }
         }
         _ => json!({"outcome": "failed", "detail": "unsupported_request_type"}),
     };

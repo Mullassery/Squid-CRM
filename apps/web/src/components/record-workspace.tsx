@@ -9,8 +9,10 @@ import {
 } from "@/lib/crm";
 import { useAsyncData } from "@/hooks/useAsyncData";
 import { useCrm, useFields } from "@/hooks/useCrm";
+import { AssistPanel } from "./assist";
 import { ConvertDialog } from "./convert-dialog";
 import { FieldInput } from "./fields";
+import { FormConsents, LeadScore, ResponseDeadline } from "./lead-panels";
 import { Associations, Properties, RecordTasks } from "./record-panels";
 import { StageDialog } from "./stage-dialog";
 import { Composer, Timeline } from "./timeline";
@@ -20,7 +22,7 @@ import type { JsonValue } from "@/lib/types";
 
 /** Figures worth seeing first, per object. */
 const HIGHLIGHTS: Record<string, string[]> = {
-  lead: ["status", "leadSource", "ownerId", "lastActivityAt"],
+  lead: ["status", "score", "leadSource", "ownerId", "lastActivityAt"],
   person: ["lifecycleStage", "companyId", "emailsSent", "emailsOpened", "lastActivityAt"],
   company: ["accountOwnerId", "peopleCount", "openDealCount", "annualRevenue", "lastActivityAt"],
   opportunity: ["amount", "probability", "closeDate", "ownerId", "stageEnteredAt"],
@@ -99,6 +101,7 @@ export function RecordWorkspace({ object, id, listHref, listLabel }: { object: s
           ))}.
         </Alert>
       ) : null}
+      {object === "lead" && !archived ? <ResponseDeadline record={record} /> : null}
       {object === "opportunity" ? <StageBar record={record} locked={locked} version={version} onMoved={refresh} /> : null}
 
       {highlights.length ? (
@@ -126,6 +129,9 @@ export function RecordWorkspace({ object, id, listHref, listLabel }: { object: s
           <Timeline target={ref} version={version} onChanged={refresh} />
         </div>
         <aside className="card card-body stack" data-part="related" aria-label="Related records">
+          <AssistPanel key={id} target={ref} />
+          {object === "lead" ? <LeadScore id={id} score={record.fields.score} version={version} /> : null}
+          {["lead", "person"].includes(object) ? <FormConsents record={ref} version={version} /> : null}
           {!["task", "note"].includes(object) ? <RecordTasks record={ref} version={version} onChanged={refresh} /> : null}
           <Associations record={ref} version={version} onChanged={refresh} />
         </aside>

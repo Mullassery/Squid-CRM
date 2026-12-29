@@ -43,6 +43,7 @@ async fn test_app() -> Router {
         s3: None,
         http_job_allow_private: false,
         http_job_allowed_hosts: Vec::new(),
+        ai: None,
     };
 
     app(AppState::new(db, config))

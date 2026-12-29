@@ -203,7 +203,11 @@ impl Db {
             "SELECT jsonb_agg(to_jsonb(l) - 'search_vector' || jsonb_build_object('activities',
                     (SELECT COALESCE(jsonb_agg(to_jsonb(a) ORDER BY a.occurred_at), '[]'::jsonb) FROM {schema}.\"crm$activity\" a
                       WHERE a.id IN (SELECT activity_id FROM {schema}.\"crm$activity_target\"
-                                      WHERE object_name = 'lead' AND record_id = l.id))))
+                                      WHERE object_name = 'lead' AND record_id = l.id)),
+                    'form_submissions', (SELECT COALESCE(jsonb_agg(to_jsonb(s) - 'token_hash' ORDER BY s.created_at), '[]'::jsonb)
+                      FROM {schema}.\"crm$form_submission\" s WHERE s.lead_id = l.id),
+                    'restrictions', (SELECT COALESCE(jsonb_agg(jsonb_build_object('scope', x.scope, 'created_at', x.created_at)), '[]'::jsonb)
+                      FROM core.processing_restrictions x WHERE x.person_id = l.id)))
                FROM {schema}.lead l WHERE l.id = ANY($1)"
         ))
         .bind(leads)
@@ -274,6 +278,7 @@ impl Db {
         }
         // A lead may be known by an email its person does not have.
         let mut lead_emails = Vec::new();
+        let mut lead_phones = Vec::new();
         if !leads.is_empty() {
             let stored: Vec<(String, Option<String>)> = sqlx::query_as(&format!(
                 "SELECT primary_email, phone FROM {schema}.lead WHERE id = ANY($1)"
@@ -288,6 +293,7 @@ impl Db {
                 }
                 if let Some(phone) = phone.filter(|p| !p.trim().is_empty()) {
                     pairs.insert(("phone".into(), subject_hash(workspace_id, "phone", &phone)));
+                    lead_phones.push(phone);
                 }
             }
         }
@@ -295,6 +301,23 @@ impl Db {
             if (*kind == "email" || *kind == "phone") && !value.trim().is_empty() {
                 pairs.insert((kind.to_string(), subject_hash(workspace_id, kind, value)));
             }
+        }
+        // Last ten digits of each number, as channels compare them.
+        let mut tails: BTreeSet<String> = BTreeSet::new();
+        let mut tail = |phone: &str| {
+            let digits: String = phone.chars().filter(char::is_ascii_digit).collect();
+            if digits.len() >= 7 {
+                tails.insert(digits[digits.len().saturating_sub(10)..].to_string());
+            }
+        };
+        for (_, _, phones) in &stored {
+            if let Ok(phones) = serde_json::from_value::<Phones>(phones.clone()) {
+                phone_values(&phones).iter().for_each(|p| tail(p));
+            }
+        }
+        lead_phones.iter().for_each(|p| tail(p));
+        for (_, value) in extra.iter().filter(|(kind, _)| *kind == "phone") {
+            tail(value);
         }
         let (kinds, hashes): (Vec<String>, Vec<String>) = pairs.into_iter().unzip();
         sqlx::query(
@@ -314,6 +337,17 @@ impl Db {
         }
         if !leads.is_empty() {
             purge_leads(&mut tx, &schema, &leads).await?;
+        }
+        // Which rules ran for them.
+        let gone: Vec<Uuid> = people.iter().chain(&leads).copied().collect();
+        for table in ["automation_runs", "automation_events"] {
+            sqlx::query(&format!(
+                "DELETE FROM core.{table} WHERE workspace_id = $1 AND record_id = ANY($2)"
+            ))
+            .bind(workspace_id)
+            .bind(&gone)
+            .execute(&mut *tx)
+            .await?;
         }
 
         // Copies: webhook delivery bodies, cached idempotent responses that
@@ -365,6 +399,16 @@ impl Db {
             .bind(&patterns)
             .execute(&mut *tx)
             .await?;
+            // Calls and messages name people by number.
+            let phones: Vec<String> = tails.into_iter().collect();
+            sqlx::query(&format!(
+                "DELETE FROM {schema}.\"crm$activity\" a WHERE a.source LIKE 'CHANNEL:%' AND (
+                    right(regexp_replace(COALESCE(a.properties->>'from', ''), '[^0-9]', '', 'g'), 10) = ANY($1)
+                 OR right(regexp_replace(COALESCE(a.properties->>'to', ''), '[^0-9]', '', 'g'), 10) = ANY($1))"
+            ))
+            .bind(&phones)
+            .execute(&mut *tx)
+            .await?;
             // Audience export snapshots hold rendered copies of people.
             sqlx::query(
                 "DELETE FROM core.audience_exports e USING core.audiences a
@@ -386,6 +430,7 @@ impl Db {
         &self,
         workspace_id: Uuid,
         people: &[Uuid],
+        leads: &[Uuid],
         changes: &Map<String, Value>,
     ) -> anyhow::Result<Result<usize, String>> {
         let schema = Self::workspace_schema_name(workspace_id);
@@ -410,14 +455,44 @@ impl Db {
                 "UPDATE {schema}.person SET {key} = $2, updated_at = now() WHERE id = ANY($1)"
             ))
             .bind(people)
-            .bind(text)
+            .bind(&text)
             .execute(&mut *tx)
             .await?;
+            if !leads.is_empty() && key != "avatar_url" {
+                sqlx::query(&format!(
+                    "UPDATE {schema}.lead SET {key} = $2, updated_at = now() WHERE id = ANY($1)"
+                ))
+                .bind(leads)
+                .bind(&text)
+                .execute(&mut *tx)
+                .await?;
+            }
         }
         tx.commit().await?;
         Ok(Ok(changes.len()))
     }
 
+    /// Scores of the leads, with what counted, for somebody who asks how they
+    /// were ranked. Empty if none is scored.
+    pub async fn dsr_lead_scores(
+        &self,
+        workspace_id: Uuid,
+        leads: &[Uuid],
+    ) -> anyhow::Result<Vec<Value>> {
+        if leads.is_empty() {
+            return Ok(Vec::new());
+        }
+        let schema = Self::schema(workspace_id)?;
+        Ok(sqlx::query_scalar(&format!(
+            "SELECT jsonb_build_object('lead_id', id, 'score', score, 'reasons', score_reasons)
+               FROM {schema}.lead WHERE id = ANY($1) AND score IS NOT NULL"
+        ))
+        .bind(leads)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// `people` may hold leads too. A restricted lead loses its score.
     pub async fn dsr_restrict(
         &self,
         workspace_id: Uuid,
@@ -436,6 +511,10 @@ impl Db {
             .bind(request_id)
             .execute(&self.pool)
             .await?;
+        }
+        if self.has_leads(workspace_id).await? {
+            crate::actor::automation(None, &[], self.rescore_leads(workspace_id, Some(people)))
+                .await?;
         }
         Ok(())
     }
@@ -575,6 +654,47 @@ impl Db {
             self.dsr_erase(workspace_id, &people, &[], "restore-replay")
                 .await?;
         }
+        // Leads who never became a person.
+        let workspaces: Vec<Uuid> =
+            sqlx::query_scalar("SELECT DISTINCT workspace_id FROM core.erased_subjects")
+                .fetch_all(&self.pool)
+                .await?;
+        for workspace_id in workspaces {
+            if !self.has_leads(workspace_id).await? {
+                continue;
+            }
+            let schema = Self::schema(workspace_id)?;
+            let erased: BTreeSet<(String, String)> = sqlx::query_as(
+                "SELECT kind, value_hash FROM core.erased_subjects WHERE workspace_id = $1",
+            )
+            .bind(workspace_id)
+            .fetch_all(&self.pool)
+            .await?
+            .into_iter()
+            .collect();
+            let leads: Vec<(String, Option<String>)> =
+                sqlx::query_as(&format!("SELECT primary_email, phone FROM {schema}.lead"))
+                    .fetch_all(&self.pool)
+                    .await?;
+            for (email, phone) in leads {
+                let phone = phone.unwrap_or_default();
+                let known: Vec<(&str, &str)> = [("email", email.as_str()), ("phone", &phone)]
+                    .into_iter()
+                    .filter(|(kind, value)| {
+                        !value.trim().is_empty()
+                            && erased.contains(&(
+                                (*kind).to_string(),
+                                subject_hash(workspace_id, kind, value),
+                            ))
+                    })
+                    .collect();
+                if !known.is_empty() {
+                    total += 1;
+                    self.dsr_erase(workspace_id, &[], &known, "restore-replay")
+                        .await?;
+                }
+            }
+        }
         Ok(total)
     }
 }
@@ -601,6 +721,10 @@ pub(crate) async fn purge_leads(
         .await?;
     }
     sqlx::query(&format!("DELETE FROM {schema}.lead WHERE id = ANY($1)"))
+        .bind(leads)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("DELETE FROM core.processing_restrictions WHERE person_id = ANY($1)")
         .bind(leads)
         .execute(&mut **tx)
         .await?;
