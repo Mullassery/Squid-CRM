@@ -3534,6 +3534,19 @@ pub(crate) async fn emit_webhooks(
     send_webhooks(state, workspace_id, hooks, operation, payload).await;
 }
 
+/// The name of `operation` between the products, for those that have one.
+fn contract_event(operation: &str) -> Option<String> {
+    let (object, action) = operation.split_once('.')?;
+    let object = match object {
+        "person" => "contact",
+        "lead" | "company" | "opportunity" => object,
+        _ => return None,
+    };
+    ["created", "updated", "deleted"]
+        .contains(&action)
+        .then(|| format!("crm.{object}.{action}"))
+}
+
 /// Sign, log and deliver an event to these webhooks.
 pub(crate) async fn send_webhooks(
     state: &AppState,
@@ -3575,7 +3588,7 @@ pub(crate) async fn send_webhooks(
     for hook in hooks {
         let event_id = Uuid::new_v4();
         let occurred_at = chrono::Utc::now();
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "id": event_id,
             "event": operation,
             "type": operation,
@@ -3584,6 +3597,22 @@ pub(crate) async fn send_webhooks(
             "occurredAt": occurred_at.to_rfc3339(),
             "data": payload,
         });
+        if let Some(event_type) = contract_event(operation) {
+            // `event.v1` of schemas/shared, beside the names above.
+            for (key, value) in [
+                ("event_id", serde_json::json!(event_id)),
+                ("event_type", serde_json::json!(event_type)),
+                ("event_version", serde_json::json!("1.0")),
+                ("tenant_id", serde_json::json!(workspace_id)),
+                ("source", serde_json::json!("squid-crm")),
+                ("occurred_at", serde_json::json!(occurred_at.to_rfc3339())),
+            ] {
+                body[key] = value;
+            }
+            if let Some(id) = payload.get("id").filter(|id| id.is_string()) {
+                body["subject"] = serde_json::json!({"system": "squid-crm", "record_id": id});
+            }
+        }
         let body_bytes = match serde_json::to_vec(&body) {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -3619,7 +3648,8 @@ pub(crate) async fn send_webhooks(
             }
         };
         let state = state.clone();
-        tokio::spawn(async move {
+        let span = crate::telemetry::work("send a webhook", event_id);
+        let send = async move {
             deliver_webhook(
                 &state,
                 &client,
@@ -3634,7 +3664,8 @@ pub(crate) async fn send_webhooks(
                 &signature,
             )
             .await;
-        });
+        };
+        tokio::spawn(tracing::Instrument::instrument(send, span));
     }
 }
 
@@ -3671,6 +3702,7 @@ async fn deliver_webhook(
     for attempt in (start_attempt + 1)..=WEBHOOK_MAX_ATTEMPTS {
         let response = client
             .post(target_url)
+            .headers(crate::telemetry::headers())
             .header("user-agent", "squid-crm-webhook/1.0")
             .header("content-type", "application/json")
             .header("x-squid-crm-event", event)
@@ -3887,7 +3919,8 @@ pub(crate) async fn replay_webhook_delivery(
     let state = state.clone();
     let event = delivery.event.clone();
     let event_id = delivery.event_id;
-    tokio::spawn(async move {
+    let span = crate::telemetry::work("send a webhook", event_id);
+    let send = async move {
         deliver_webhook(
             &state,
             &client,
@@ -3902,7 +3935,8 @@ pub(crate) async fn replay_webhook_delivery(
             &signature,
         )
         .await;
-    });
+    };
+    tokio::spawn(tracing::Instrument::instrument(send, span));
     Ok(true)
 }
 
@@ -3944,7 +3978,8 @@ pub(crate) async fn requeue_webhook_delivery(
     let event = delivery.event.clone();
     let event_id = delivery.event_id;
     let start_attempt = delivery.attempts;
-    tokio::spawn(async move {
+    let span = crate::telemetry::work("send a webhook", event_id);
+    let send = async move {
         deliver_webhook(
             &state,
             &client,
@@ -3959,7 +3994,8 @@ pub(crate) async fn requeue_webhook_delivery(
             &signature,
         )
         .await;
-    });
+    };
+    tokio::spawn(tracing::Instrument::instrument(send, span));
     Ok(())
 }
 

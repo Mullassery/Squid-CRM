@@ -18,7 +18,7 @@ use squid_crm_db::crm::activity::{ActivityInput, ActivityPatch, RecordRef, Timel
 use squid_crm_db::crm::field::{Field, Kind};
 use squid_crm_db::crm::insight::ReportQuery;
 use squid_crm_db::crm::lead::ConvertInput;
-use squid_crm_db::crm::outreach::{ExternalPerson, Ingested, MessageEvent};
+use squid_crm_db::crm::outreach::{ExternalPerson, Ingested, Told};
 use squid_crm_db::crm::pipeline::{
     BoardQuery, MoveInput, PipelineInput, PipelinePatch, StageInput, StagePatch,
 };
@@ -1620,11 +1620,17 @@ async fn ingest_messages(
 ) -> Answer {
     let auth = require_capability(&state, &headers, Capability::Update).await?;
     let mut counts = [0usize; 4];
-    for event in rows::<MessageEvent>(&bytes)? {
-        let outcome = state
-            .db
-            .ingest_message_event(auth.workspace_id, &event)
-            .await?;
+    for (i, row) in rows::<Value>(&bytes)?.into_iter().enumerate() {
+        let told = Told::parse(row).map_err(|e| bad(format!("Row {i}: {e}")))?;
+        let outcome = match &told {
+            Told::Message(event) => {
+                state
+                    .db
+                    .ingest_message_event(auth.workspace_id, event)
+                    .await?
+            }
+            Told::Handover(event) => state.db.ingest_handover(auth.workspace_id, event).await?,
+        };
         counts[match outcome {
             Ingested::Applied => 0,
             Ingested::Duplicate => 1,

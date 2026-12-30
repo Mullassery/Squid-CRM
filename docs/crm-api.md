@@ -9,6 +9,13 @@ capabilities. `/rest/{object}` and `/graphql` are unchanged.
 singular name of a custom object. Keys are camelCase. Errors use the envelope in
 [`api.md`](./api.md#error-handling).
 
+The same routes are under `/api/v1/crm/` in the format all four products share
+(`schemas/shared/response.v1.json`): `contacts`, `companies`, `leads` and
+`opportunities` for records (`GET /api/v1/crm/contacts?search=ada&limit=20`),
+`tasks` and `notes`, and everything below without `/rest/crm`, such as
+`/api/v1/crm/activities`. `API_RATE_LIMIT_PER_MINUTE` is per caller, 1200 by
+default, 0 for none.
+
 ## Records
 
 | Route | |

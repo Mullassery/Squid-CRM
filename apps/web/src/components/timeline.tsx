@@ -39,6 +39,7 @@ const FILTERS: [string, string][] = [
 ];
 const EDITABLE = ["CALL", "MEETING", "EMAIL", "MESSAGE"];
 const SOURCES: Record<string, string> = { APP: "Squid-CRM", API: "API", SYSTEM: "System", PYOUTREACH: "PyOutreach", VOXORA: "Voxora-Studio", AUTOMATION: "Automation", FORM: "Web form" };
+const CHANNELS: Record<string, string> = { whatsapp: "WhatsApp", push: "Push", sms: "SMS" };
 const sourceName = (source: string) => SOURCES[source] ?? (source.startsWith("CHANNEL:") ? "Phone or messaging provider" : source);
 
 function plain(value: unknown): string {
@@ -78,15 +79,19 @@ export function TimelineEntry({ item, subject, onChanged }: { item: TimelineItem
   const others = item.targets.filter((t) => t.title && t.id !== subject?.id);
   const long = (item.body?.length ?? 0) > 280;
   const own = item.kind === "NOTE" || item.kind === "TASK";
-  const events = (p.events as { verb: string; at?: string }[] | undefined) ?? [];
+  const events = (p.events as { verb: string; at?: string; reason?: string }[] | undefined) ?? [];
+  const outreach = item.source === "PYOUTREACH" && item.kind === "MESSAGE";
+  const channel = outreach ? (CHANNELS[String(p.channel)] ?? humanize(String(p.channel ?? "message"))) : null;
+  const label = channel ? `${channel} ${p.direction === "in" ? "message from them" : "message"}` : kind.label;
   return (
     <li className="timeline-item" data-kind={item.kind}>
       <span className="timeline-icon"><Icon name={kind.icon} size={15} /></span>
       <div className="timeline-main">
         <div className="timeline-head">
           <span>
-            <strong>{own ? <Link className="text-link" href={recordHref(item.kind.toLowerCase(), item.id)}>{item.title || kind.label}</Link> : item.title || kind.label}</strong>
-            {item.title ? <span className="muted"> · {kind.label}</span> : null}
+            <strong>{own ? <Link className="text-link" href={recordHref(item.kind.toLowerCase(), item.id)}>{item.title || kind.label}</Link> : item.title || label}</strong>
+            {item.title ? <span className="muted"> · {label}</span> : null}
+            {outreach && p.author ? <span className="muted"> · by {String(p.author)}</span> : null}
             {item.kind === "STAGE_CHANGED" ? <> {plain(p.from)} → <strong>{plain(p.to)}</strong></> : null}
           </span>
           <time dateTime={item.occurredAt} title={formatWhen(item.occurredAt)}>{relativeTime(item.occurredAt)}</time>
@@ -108,7 +113,7 @@ export function TimelineEntry({ item, subject, onChanged }: { item: TimelineItem
         {p.changes ? <Changes changes={p.changes as Record<string, { from?: unknown; to?: unknown }>} /> : null}
         {events.length ? (
           <div className="inline-actions small" aria-label="Delivery">
-            {events.map((e, i) => <Badge key={i} tone={["bounced", "failed", "complained", "unsubscribed"].includes(e.verb) ? "danger" : ["opened", "clicked", "replied"].includes(e.verb) ? "success" : undefined}>{humanize(e.verb)}</Badge>)}
+            {events.map((e, i) => <Badge key={i} title={e.reason} tone={["bounced", "failed", "complained", "unsubscribed"].includes(e.verb) ? "danger" : ["opened", "clicked", "replied", "received"].includes(e.verb) ? "success" : undefined}>{humanize(e.verb)}</Badge>)}
           </div>
         ) : null}
         {item.body ? <p className="timeline-body">{long && !open ? `${item.body.slice(0, 280)}…` : item.body}</p> : null}

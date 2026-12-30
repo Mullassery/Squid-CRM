@@ -4,18 +4,25 @@ use anyhow::Context;
 use squid_crm_api::{app, AppState};
 use squid_crm_core::Config;
 use squid_crm_db::Db;
-use tracing_subscriber::EnvFilter;
 
+// The retention and ops subcommands print reports on stdout; logs go to stderr.
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // The retention and ops subcommands print reports on stdout; logs go to stderr.
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .with_writer(std::io::stderr)
-        .init();
+    let telemetry =
+        squid_crm_api::telemetry::start("squid-crm", env!("CARGO_PKG_VERSION"), "info")?;
+    let ended = run().await;
+    if let Err(e) = &ended {
+        tracing::error!(error = format!("{e:#}"), "stopped by an error");
+    }
+    telemetry.stop().await;
+    match ended? {
+        0 => Ok(()),
+        code => std::process::exit(code),
+    }
+}
 
+/// Answers with the exit code.
+async fn run() -> anyhow::Result<i32> {
     let config = Config::from_env().map_err(anyhow::Error::msg)?;
 
     let db = Db::connect(&config.database_url, 20)
@@ -34,13 +41,15 @@ async fn main() -> anyhow::Result<()> {
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("retention") => return retention(&db, &args[1..]).await,
+        Some("retention") => {
+            retention(&db, &args[1..]).await?;
+            return Ok(0);
+        }
         Some(
             cmd @ ("backup" | "restore" | "config-export" | "config-import" | "privacy-check"
             | "schedule"),
         ) => {
-            let code = ops::run(&db.pool, &config.database_url, cmd, &args[1..]).await?;
-            std::process::exit(code);
+            return ops::run(&db.pool, &config.database_url, cmd, &args[1..]).await;
         }
         _ => {}
     }
@@ -68,7 +77,7 @@ async fn main() -> anyhow::Result<()> {
     .await
     .context("server error")?;
 
-    Ok(())
+    Ok(0)
 }
 
 /// `squid-crm-server retention [--dry-run] [plan.json]`: apply a PyPrivacyCore

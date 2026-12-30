@@ -5,6 +5,29 @@ on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- WhatsApp conversations on the contact's timeline: messages sent, read, answered
+  and failed, when the person wrote, and who on the team replied
+  (`docs/pyoutreach-activity.md`).
+- A task when PyOutreach asks sales to follow up on a conversation.
+- `/api/v1/crm/`: contacts, companies, leads, opportunities, activities and the
+  rest with one answer format and a limit per caller
+  (`API_RATE_LIMIT_PER_MINUTE`, 1200). The older addresses are unchanged.
+- Webhooks for people, companies, leads and opportunities also carry the fields
+  of `event.v1`, the format all four products share (`schemas/shared`).
+- Errors, logs and traces over OpenTelemetry, for Datadog or any other tool that
+  takes OTLP. Off until `OTEL_EXPORTER_OTLP_ENDPOINT` is set
+  (`docs/OBSERVABILITY.md`).
+- Fields to filter by: `whatsappSent`, `whatsappEngaged`, `whatsappFailed`,
+  `lastWhatsappAt`, `lastWhatsappReplyAt`, `whatsappUnsubscribed` and
+  `emailUnsubscribed`.
+
+### Fixed
+
+- Saving a person no longer drops the country calling code kept beside their
+  phone number. It becomes part of the number.
+
 ## [0.5.0] - 2026-12-29
 
 **Before you upgrade**
