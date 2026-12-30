@@ -2100,6 +2100,119 @@ async fn pyoutreach_mail_shows_on_the_contact() {
 }
 
 #[tokio::test]
+async fn whatsapp_conversations_and_outcomes_reach_the_timeline() {
+    let crm = Crm::new().await;
+    let key = crm.api_key().await;
+    let person = crm
+        .create("person", json!({"firstName": "Ada", "email": email("wa")}))
+        .await;
+    let (sale, question, answer, failed) = (
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    );
+    let row = |n: i32, verb: &str, message: Uuid, more: Value| {
+        let mut r = json!({"id": format!("{message}-{verb}"), "event_id": format!("{message}-{verb}"),
+            "event_name": format!("message.{verb}"), "occurred_at": format!("2026-02-01T10:0{n}:00Z"),
+            "customer_id": person, "message_id": message, "channel": "whatsapp"});
+        r.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        r
+    };
+    let rows = json!([
+        row(
+            1,
+            "sent",
+            sale,
+            json!({"direction": "out", "campaign": "Spring sale"})
+        ),
+        row(2, "opened", sale, json!({"direction": "out"})),
+        row(
+            3,
+            "received",
+            question,
+            json!({"direction": "in", "kind": "text"})
+        ),
+        row(3, "replied", sale, json!({"direction": "out"})),
+        row(
+            4,
+            "sent",
+            answer,
+            json!({"direction": "out", "kind": "text", "author": "ina"})
+        ),
+        row(
+            5,
+            "failed",
+            failed,
+            json!({"direction": "out", "reason": "rejected"})
+        ),
+    ]);
+    let path = "/rest/crm/ingest/pyoutreach/messages";
+    let first = crm.call(&key, "POST", path, Some(rows.clone())).await.ok();
+    assert_eq!(
+        (&first["applied"], &first["ignored"]),
+        (&json!(6), &json!(0)),
+        "{first}"
+    );
+    let again = crm.call(&key, "POST", path, Some(rows)).await.ok();
+    assert_eq!(again["duplicates"], 6, "{again}");
+
+    let items = crm.timeline("person", &person).await;
+    let of = |id: Uuid| {
+        let id = id.to_string();
+        items
+            .iter()
+            .find(|i| i["properties"]["messageId"] == id.as_str())
+            .unwrap()
+    };
+    assert_eq!(of(sale)["title"], "Spring sale");
+    assert_eq!(of(sale)["properties"]["status"], "replied");
+    assert_eq!(of(question)["kind"], "MESSAGE");
+    assert_eq!(of(question)["properties"]["direction"], "in");
+    assert_eq!(of(answer)["properties"]["author"], "ina");
+    assert_eq!(of(failed)["properties"]["events"][0]["reason"], "rejected");
+
+    let f = crm.fields("person", &person).await;
+    assert_eq!(
+        (
+            &f["whatsappSent"],
+            &f["whatsappEngaged"],
+            &f["whatsappFailed"],
+            &f["emailsSent"]
+        ),
+        (&json!(2), &json!(1), &json!(1), &json!(0)),
+        "{f}"
+    );
+    assert!(f["lastWhatsappReplyAt"]
+        .as_str()
+        .unwrap()
+        .starts_with("2026-02-01T10:03"));
+    assert_eq!(f["whatsappUnsubscribed"], false);
+
+    // Stopping on WhatsApp is not unsubscribing from email, and is no message.
+    let stop = row(
+        6,
+        "unsubscribed",
+        Uuid::new_v4(),
+        json!({"direction": "in"}),
+    );
+    crm.call(&key, "POST", path, Some(stop)).await.ok();
+    let f = crm.fields("person", &person).await;
+    assert_eq!(
+        (
+            &f["whatsappUnsubscribed"],
+            &f["emailUnsubscribed"],
+            &f["unsubscribed"],
+            &f["whatsappSent"]
+        ),
+        (&json!(true), &json!(false), &json!(true), &json!(2)),
+        "{f}"
+    );
+}
+
+#[tokio::test]
 async fn privacy_requests_cover_leads_and_timelines() {
     let crm = Crm::new().await;
     let address = email("subject");
@@ -3316,4 +3429,284 @@ async fn voxora_calls_are_contact_only_if_real_and_answered() {
     .await
     .unwrap();
     assert_eq!(left, 0);
+}
+
+/// Checks `value` against a contract, with the checker all four products use.
+#[track_caller]
+fn keeps_to(contract: &str, value: &Value) {
+    let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/shared");
+    let script = "import sys, json; sys.path.insert(0, sys.argv[1]); import check; \
+                  e = check.validate(sys.argv[2], json.loads(sys.argv[3])); sys.exit('; '.join(map(str, e or [])) or 0)";
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    let out = std::process::Command::new(python)
+        .args(["-B", "-c", script, folder, contract, &value.to_string()])
+        .output()
+        .expect("python3 checks the contracts");
+    assert!(
+        out.status.success(),
+        "{contract}: {}\n{value:#}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// `engagement.event.v1`, as PyOutreach's feed gives it.
+fn engagement(kind: &str, customer: &str, n: i32, more: Value) -> Value {
+    let mut e = json!({"event_id": Uuid::new_v4(), "event_type": format!("engagement.{kind}"), "event_version": "1.0",
+        "tenant_id": "t", "source": "pyoutreach", "customer_id": customer, "occurred_at": format!("2026-02-01T10:0{n}:00Z"),
+        "journey_id": null, "conversation_id": null, "message_id": null, "channel": "whatsapp", "data": {}});
+    e.as_object_mut()
+        .unwrap()
+        .extend(more.as_object().unwrap().clone());
+    keeps_to("engagement.event.v1", &e);
+    e
+}
+
+#[tokio::test]
+async fn a_conversation_becomes_one_follow_up() {
+    let crm = Crm::new().await;
+    let key = crm.api_key().await;
+    let person = crm.create("person", json!({"firstName": "Ada"})).await;
+    let (conversation, profile) = (Uuid::new_v4(), Uuid::new_v4().to_string());
+    let send = |event: Value| {
+        let (crm, key) = (&crm, key.clone());
+        async move {
+            let path = "/rest/crm/ingest/pyoutreach/messages";
+            crm.call(&key, "POST", path, Some(event)).await.ok()
+        }
+    };
+    let ask = |n: i32, note: &str| {
+        let more = json!({"conversation_id": conversation, "data": {"note": note}});
+        engagement("conversation.handed_over", &profile, n, more)
+    };
+    let tasks = || async {
+        let all = crm.call(&key, "GET", "/rest/tasks", None).await.ok();
+        let mut all = all["data"]["tasks"].as_array().unwrap().clone();
+        all.sort_by_key(|t| t["createdAt"].as_str().unwrap().to_string());
+        all
+    };
+
+    let message = engagement(
+        "message.sent",
+        &profile,
+        1,
+        json!({"message_id": Uuid::new_v4(), "data": {"campaign": "Spring"}}),
+    );
+    assert_eq!(send(message).await["unmatched"], 1);
+    let first = ask(2, "Enterprise pricing");
+    assert_eq!(send(first.clone()).await["unmatched"], 1);
+    assert_eq!(send(first).await["duplicates"], 1);
+    send(ask(3, "Enterprise pricing, 200 seats")).await;
+    // An older one that arrives late changes nothing.
+    send(ask(1, "Hello")).await;
+    let open = tasks().await;
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0]["title"], "Follow up: Enterprise pricing, 200 seats");
+    assert!(open[0]["dueAt"]
+        .as_str()
+        .unwrap()
+        .starts_with("2026-02-02T10:02"));
+
+    // Who it is about comes later, from the Hub.
+    let who = json!({"contract": "customer.identity", "version": "1.0", "tenant_id": "t", "global_customer_id": profile,
+        "source_system": "pycustomerhub", "external_references": [{"system": "squid-crm", "record_id": person}]});
+    keeps_to("customer.identity.v1", &who);
+    let path = "/rest/crm/ingest/pyoutreach/people";
+    let linked = crm.call(&key, "POST", path, Some(who)).await.ok();
+    assert_eq!(linked["linked"], 1);
+    let f = crm.fields("person", &person).await;
+    assert_eq!(
+        (&f["openTaskCount"], &f["whatsappSent"]),
+        (&json!(1), &json!(1))
+    );
+
+    // Once it is done, the next one is new.
+    let path = format!("/rest/tasks/{}", open[0]["id"].as_str().unwrap());
+    crm.call(&key, "PATCH", &path, Some(json!({"status": "DONE"})))
+        .await
+        .ok();
+    assert_eq!(send(ask(5, "Contract")).await["applied"], 1);
+    assert_eq!(tasks().await.len(), 2);
+    assert_eq!(crm.fields("person", &person).await["openTaskCount"], 1);
+
+    let nobody = json!({"event_id": "x", "event_type": "engagement.message.sent", "occurred_at": "2026-02-01T10:00:00Z",
+        "customer_id": person, "channel": "whatsapp"});
+    let refused = crm
+        .call(
+            &key,
+            "POST",
+            "/rest/crm/ingest/pyoutreach/messages",
+            Some(nobody),
+        )
+        .await;
+    assert!(refused
+        .fails(StatusCode::BAD_REQUEST)
+        .contains("message_id"));
+}
+
+#[tokio::test]
+async fn webhooks_carry_the_shared_event() {
+    let crm = Crm::new().await;
+    let hook = crm.hook(&["*", "lead.created"]).await;
+    let person = crm.create("person", json!({"firstName": "Ada"})).await;
+    let lead = crm.create("lead", json!({"firstName": "Bo"})).await;
+    let pool = sqlx::PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    let bodies: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT request_body FROM core.webhook_deliveries WHERE webhook_id = $1 ORDER BY created_at",
+    )
+    .bind(hook)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let mut told = Vec::new();
+    for body in bodies {
+        let event: Value = serde_json::from_slice(&body).unwrap();
+        if event["event_type"].is_string() {
+            keeps_to("event.v1", &event);
+            assert_eq!(event["event_id"], event["id"]);
+            told.push((
+                event["event_type"].clone(),
+                event["subject"]["record_id"].clone(),
+            ));
+        }
+    }
+    assert_eq!(
+        told,
+        [
+            (json!("crm.contact.created"), json!(person)),
+            (json!("crm.lead.created"), json!(lead))
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_versioned_api_answers_in_one_format() {
+    let crm = Crm::new().await;
+    let other = Crm::new().await;
+    let key = crm.api_key().await;
+    let ask = |key: String, method: &'static str, path: String, body: Option<Value>| {
+        let crm = &crm;
+        async move {
+            let path = format!("/api/v1/crm{path}");
+            let reply = crm.call(&key, method, &path, body).await;
+            keeps_to("response.v1", &reply.body);
+            (reply.status.as_u16(), reply.body)
+        }
+    };
+    let (status, made) = ask(
+        key.clone(),
+        "POST",
+        "/contacts".into(),
+        Some(json!({"firstName": "Ada"})),
+    )
+    .await;
+    assert_eq!(
+        (status, &made["meta"]["tenant_id"]),
+        (201, &json!(crm.workspace))
+    );
+    let id = made["data"]["id"].as_str().unwrap().to_string();
+    let (_, one) = ask(key.clone(), "GET", format!("/contacts/{id}"), None).await;
+    assert_eq!(one["data"]["id"], json!(id));
+    let (_, list) = ask(
+        key.clone(),
+        "GET",
+        "/contacts?limit=5&search=ada".into(),
+        None,
+    )
+    .await;
+    assert_eq!(
+        list["data"]["records"].as_array().map(Vec::len),
+        Some(1),
+        "{list}"
+    );
+    let (status, lead) = ask(
+        key.clone(),
+        "POST",
+        "/leads".into(),
+        Some(json!({"firstName": "Bo", "email": email("bo")})),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let lead = lead["data"]["id"].as_str().unwrap();
+    for path in [
+        format!("/leads/{lead}/matches"),
+        format!("/contacts/{id}/timeline"),
+        "/opportunities".into(),
+        "/activities".into(),
+        "/tasks".into(),
+        "/pipelines".into(),
+    ] {
+        let (status, body) = ask(key.clone(), "GET", path.clone(), None).await;
+        assert_eq!(status, 200, "{path}: {body}");
+    }
+    let theirs = other.create("person", json!({"firstName": "Eve"})).await;
+    for (key, method, path, body, status, code) in [
+        (
+            key.clone(),
+            "GET",
+            format!("/contacts/{theirs}"),
+            None,
+            404,
+            "RESOURCE_NOT_FOUND",
+        ),
+        (
+            key.clone(),
+            "GET",
+            "/nothing".into(),
+            None,
+            404,
+            "RESOURCE_NOT_FOUND",
+        ),
+        (
+            key.clone(),
+            "GET",
+            "/contacts?colour=red".into(),
+            None,
+            400,
+            "VALIDATION_FAILED",
+        ),
+        (
+            key.clone(),
+            "POST",
+            "/contacts".into(),
+            Some(json!({"nose": 1})),
+            400,
+            "VALIDATION_FAILED",
+        ),
+        (
+            "Bearer wrong".into(),
+            "GET",
+            "/contacts".into(),
+            None,
+            401,
+            "AUTHENTICATION_REQUIRED",
+        ),
+    ] {
+        let (got, answer) = ask(key, method, path.clone(), body).await;
+        assert_eq!(
+            (got, answer["error"]["code"].as_str()),
+            (status, Some(code)),
+            "{path}: {answer}"
+        );
+    }
+
+    // The limit is each caller's own.
+    let app = squid_crm_api::versioned::beside(crm.app.clone(), crm.state.clone(), 2);
+    let mut seen = Vec::new();
+    for who in ["a", "a", "a", "b"] {
+        let request = Request::get("/api/v1/crm/contacts")
+            .header(header::AUTHORIZATION, format!("Bearer {who}"))
+            .body(Body::empty())
+            .unwrap();
+        seen.push(
+            app.clone()
+                .oneshot(request)
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+        );
+    }
+    assert_eq!(seen, [401, 401, 429, 401]);
 }

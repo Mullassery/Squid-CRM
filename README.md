@@ -344,10 +344,12 @@ check`; its exit code is the outcome). See
 | Leads, deals, pipelines, timeline, reports, duplicates, CSV | **Well** | REST and GraphQL on real PostgreSQL; the main flows in a real browser | Large data sets: there is no load test |
 | Automation rules, lead scores, response deadlines | **Well** | Every trigger, assignment, loops, failures and restricted people on real PostgreSQL; a rule built in a real browser | Several servers sharing the queue; large backlogs |
 | Web forms | **Well** | Consent, repeat sending, bots, restricted and erased people; filled in in a real browser | Determined spammers: there is no CAPTCHA |
+| PyOutreach's messages, answers and follow-ups; the versioned API | **Well** | Real PostgreSQL: late, repeated and unknown people, one task per conversation; events and answers checked against `schemas/shared`; the route to a WhatsApp campaign and back with all four real programs, in PyOutreach's tests | WhatsApp itself |
 | Calls from Voxora-Studio | **Partly** | Its call format on real PostgreSQL; once by hand with Voxora-Studio's own server, without a real carrier | Real calls. Voxora-Studio 0.7.0 and older write a note instead |
 | Calls and messages from other providers | **Partly** | Reports in Twilio's format, posted by the tests | A real provider account |
 | AI summaries and filters | **Partly** | A local stand-in for the provider: what is sent, what is withheld, refusals and errors | A real model, and how good its answers are |
 | Custom objects, fields, views, search | **Well** | Created, used and deleted through the API on real PostgreSQL | No known gap |
+| Errors, logs and traces over OpenTelemetry | **Partly** | Sent to a local collector while running with the other three products, in PyOutreach's tests | Datadog itself |
 | Webhooks | **Well** | Signing, retries and repeat delivery against a local receiver | No known gap |
 | Data-subject requests, retention, restore after erasure | **Well** | Real PostgreSQL | With a running PyDSR; restoring a full backup |
 | Web client | **Partly** | 28 browser tests in Chromium, with a phone-size layout check | Safari and Firefox |
@@ -356,7 +358,7 @@ check`; its exit code is the outcome). See
 | Python client and dlt/Airflow helpers | **Partly** | 16 tests with a local stand-in for the server | Against a running Squid-CRM |
 | Invitation emails | **No** | No test | Squid-CRM sends no email: you pass the link on yourself |
 
-Last checked: 2026-12-28.
+Last checked: 2026-12-30.
 
 ## Security
 
@@ -392,7 +394,8 @@ open:
 - [ ] Threat model review, fuzz/property tests, benchmarks, SBOM and release docs
 
 The plan is in [`docs/ROADMAP.md`](./docs/ROADMAP.md); the working checklist is
-[`docs/internal/TODO.md`](./docs/internal/TODO.md).
+[`docs/internal/TODO.md`](./docs/internal/TODO.md). Sending errors, logs and
+traces to Datadog or another tool: [`docs/OBSERVABILITY.md`](./docs/OBSERVABILITY.md).
 
 ## Contributing
 

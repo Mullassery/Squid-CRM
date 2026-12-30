@@ -59,12 +59,14 @@ export function IconButton({
 
 export function Badge({
   tone,
+  title,
   children,
 }: {
   tone?: "success" | "warning" | "danger" | "accent";
+  title?: string;
   children: ReactNode;
 }) {
-  return <span className={cn("badge", tone)}>{children}</span>;
+  return <span className={cn("badge", tone)} title={title}>{children}</span>;
 }
 
 const toneByStatus: Record<string, "success" | "warning" | "danger" | "accent"> = {

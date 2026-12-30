@@ -111,6 +111,16 @@ const stageOptions = [
   { value: "CUSTOMER", label: "Customer" },
 ];
 
+
+/** The form has one box, so a country code kept beside the number joins it. */
+function fullPhone(phones: Record<string, unknown>): string {
+  const number = text(phones.primaryPhoneNumber).trim();
+  const code = text(phones.primaryPhoneCallingCode).replace(/\D/g, "").replace(/^0+/, "");
+  if (!number || !code || /^(\+|00)/.test(number)) return number;
+  // Italian numbers keep their zero.
+  return `+${code} ${code === "39" ? number : number.replace(/^0/, "")}`;
+}
+
 const people: ResourceConfig = {
   key: "people",
   objectName: "person",
@@ -131,7 +141,7 @@ const people: ResourceConfig = {
     { key: "primaryEmail", label: "Email", kind: "email", list: true },
     { key: "jobTitle", label: "Job title", kind: "text", list: true },
     { key: "companyId", label: "Company", kind: "relation", relation: "company", list: true },
-    { key: "phone", label: "Phone", kind: "text" },
+    { key: "phone", label: "Phone", kind: "text", help: "With the country code, such as +49 170 1234567. WhatsApp needs it." },
     { key: "additionalEmails", label: "Additional emails", kind: "text", help: "Comma separated" },
     { key: "linkedinUrl", label: "LinkedIn URL", kind: "text" },
     { key: "avatarUrl", label: "Avatar URL", kind: "text" },
@@ -151,7 +161,7 @@ const people: ResourceConfig = {
       additionalEmails: additional,
       jobTitle: text(record.jobTitle),
       companyId: text(record.companyId),
-      phone: text(phones.primaryPhoneNumber),
+      phone: fullPhone(phones),
       linkedinUrl: text(linkedin.primaryLinkUrl),
       avatarUrl: text(record.avatarUrl),
     };

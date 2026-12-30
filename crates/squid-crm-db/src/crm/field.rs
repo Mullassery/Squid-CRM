@@ -444,6 +444,12 @@ fn computed(object: &str, schema: &str) -> Vec<Field> {
         )
     };
     let sent = "a.source = 'PYOUTREACH' AND a.properties->>'channel' = 'email' AND a.properties->>'status' <> 'failed'";
+    // Ours alone: an opt-out can come without any message, and answers are theirs.
+    let whatsapp = r#"a.source = 'PYOUTREACH' AND a.properties->>'channel' = 'whatsapp'"#;
+    let whatsapp_sent = &format!(
+        r#"{whatsapp} AND a.properties->'events' @> '[{{"verb":"sent"}}]' AND a.properties->>'status' <> 'failed'"#
+    );
+    let refused = "a.properties->>'status' IN ('unsubscribed', 'complained')";
     match object {
         "company" => out.extend([
             field("peopleCount", "People", Kind::Number, count("person", "r.company_id = t.id")),
@@ -479,8 +485,43 @@ fn computed(object: &str, schema: &str) -> Vec<Field> {
                 Kind::Boolean,
                 format!(
                     "(EXISTS {})",
-                    activity("1", "a.source = 'PYOUTREACH' AND a.properties->>'status' IN ('unsubscribed', 'complained')")
+                    activity("1", &format!("a.source = 'PYOUTREACH' AND {refused}"))
                 ),
+            ),
+            field(
+                "emailUnsubscribed",
+                "Unsubscribed from email",
+                Kind::Boolean,
+                format!(
+                    "(EXISTS {})",
+                    activity("1", &format!("a.source = 'PYOUTREACH' AND a.properties->>'channel' = 'email' AND {refused}"))
+                ),
+            ),
+            field("whatsappSent", "WhatsApp messages sent", Kind::Number, activity("count(*)", whatsapp_sent)),
+            field(
+                "whatsappEngaged",
+                "WhatsApp messages engaged",
+                Kind::Number,
+                activity("count(*)", &format!("{whatsapp_sent} AND a.properties->>'engagedAt' IS NOT NULL")),
+            ),
+            field(
+                "whatsappFailed",
+                "WhatsApp messages failed",
+                Kind::Number,
+                activity("count(*)", &format!("{whatsapp} AND a.properties->>'status' = 'failed'")),
+            ),
+            field("lastWhatsappAt", "Last WhatsApp message to them", Kind::Date, activity("max(a.occurred_at)", whatsapp_sent)),
+            field(
+                "lastWhatsappReplyAt",
+                "Last WhatsApp message from them",
+                Kind::Date,
+                activity("max((a.properties->>'repliedAt')::timestamptz)", whatsapp),
+            ),
+            field(
+                "whatsappUnsubscribed",
+                "Stopped marketing on WhatsApp",
+                Kind::Boolean,
+                format!("(EXISTS {})", activity("1", &format!("{whatsapp} AND {refused}"))),
             ),
         ]),
         _ => {}

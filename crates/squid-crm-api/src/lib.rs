@@ -20,6 +20,8 @@ pub mod s3;
 pub use automation::run_automation_worker;
 pub use rest::{run_job_worker, run_maintenance_worker, run_webhook_replay_worker};
 pub mod sorting;
+pub mod telemetry;
+pub mod versioned;
 
 use std::sync::Arc;
 
@@ -228,7 +230,7 @@ pub fn app(state: AppState) -> Router {
             axum::http::HeaderName::from_static("x-correlation-id"),
         ]);
 
-    Router::new()
+    let routes = Router::new()
         .route("/healthz", get(rest::healthz))
         .route("/openapi.json", get(openapi::spec))
         .route("/api/dsr/tasks", post(dsr::task))
@@ -401,9 +403,11 @@ pub fn app(state: AppState) -> Router {
         .layer(middleware::from_fn_with_state(state.clone(), csrf_guard))
         .layer(RequestBodyLimitLayer::new(2 * 1024 * 1024))
         .layer(TraceLayer::new_for_http())
+        .layer(middleware::from_fn(telemetry::requests))
         .layer(cors)
         .layer(middleware::from_fn(correlation_id))
-        .with_state(state)
+        .with_state(state.clone());
+    versioned::beside(routes, state, versioned::limit_from_env())
 }
 
 /// Let the database attribute a request's changes to whoever it turns out to
